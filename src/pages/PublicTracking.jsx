@@ -2417,7 +2417,7 @@ export default function PublicTracking() {
         <SectionHeader
           title="Boarding now"
           count={boardingTrips.length}
-          hint="These vans are accepting passengers. Each van may board independently; there is no cooperative FIFO waiting line."
+          hint="These vans are accepting passengers. Each van may board independently."
         />
 
         <Card className="overflow-hidden">
