@@ -34,6 +34,9 @@ const ETA_STATUSES = ['DEPARTING', 'DEPARTED', 'ARRIVING', 'DELAYED'];
 const DELAY_STATUSES = ['DEPARTING', 'DEPARTED', 'ARRIVING', 'DELAYED'];
 const MAP_VISIBLE_STATUSES = ['BOARDING', 'DEPARTING', 'DEPARTED', 'ARRIVING', 'DELAYED'];
 const STATUS_PRIORITY = ['DEPARTED', 'ARRIVING', 'DEPARTING', 'DELAYED', 'BOARDING'];
+// Seat capacity and availability remain editable throughout boarding and travel.
+// The backend prevents capacity exceeding the van's registered capacity.
+const SEAT_EDITABLE_STATUSES = ['BOARDING', 'DEPARTING', 'DEPARTED', 'ARRIVING', 'DELAYED'];
 const DELAY_OPTIONS = [5, 10, 15, 30];
 const MUNICIPALITY_DURATIONS = [
   { name: 'Bato', minutes: 30 },
@@ -90,6 +93,7 @@ const ICONS = {
   alert: 'M12 9v4M12 17h.01M10.3 4l-8 14a2 2 0 001.7 3h16a2 2 0 001.7-3l-8-14a2 2 0 00-3.4 0z',
   refresh: 'M20 11a8 8 0 00-14.9-3M4 5v4h4M4 13a8 8 0 0014.9 3M20 19v-4h-4',
   trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 002 2h6a2 2 0 002-2l1-12M9 7V4h6v3',
+  minus: 'M5 12h14',
 };
 
 function Icon({ name, className = 'h-5 w-5' }) {
@@ -128,14 +132,8 @@ function persistContactNumbersLocally(numbers, registeredNumber = '') {
   try {
     const user = readStoredUser();
     if (!user) return;
-    const primary =
-      cleanContactNumber(registeredNumber) ||
-      cleanContactNumber(user.contactNumber);
-    // The login response may omit contactNumber. The driver's own trip API
-    // includes it, so cache that registration value for the account screen.
-    if (primary && !cleanContactNumber(user.contactNumber)) {
-      user.contactNumber = primary;
-    }
+    const primary = cleanContactNumber(registeredNumber) || cleanContactNumber(user.contactNumber);
+    if (primary && !cleanContactNumber(user.contactNumber)) user.contactNumber = primary;
     user.contactNumbers = mergeContactNumbers(primary, numbers);
     localStorage.setItem('user', JSON.stringify(user));
   } catch { /* ignore */ }
@@ -153,7 +151,7 @@ function haversineMeters(lat1, lng1, lat2, lng2) {
   const r = 6371000; const rad = (value) => value * Math.PI / 180;
   const dLat = rad(lat2 - lat1); const dLng = rad(lng2 - lng1);
   const a = Math.sin(dLat / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLng / 2) ** 2;
-  return r * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return 2 * r * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 const msToKmh = (mps) => typeof mps !== 'number' || Number.isNaN(mps) ? null : Math.round(mps * 3.6);
 const fmtTime = (date) => date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -180,9 +178,16 @@ function getEta(trip, meta) {
   return new Date(departure.getTime() + (routeMinutes(trip) + (meta?.delay ?? 0)) * 60000);
 }
 function getSeats(trip, seatMap) {
-  if (seatMap[trip.id]) return seatMap[trip.id];
-  const total = trip.totalSeats ?? trip.van?.capacity ?? 14;
-  return { total, available: trip.availableSeats ?? total };
+  const registeredCapacity = Number(trip?.van?.capacity ?? trip?.totalSeats ?? 14);
+  const mapped = seatMap[trip.id];
+  const total = mapped?.total ?? trip.totalSeats ?? registeredCapacity;
+  const safeTotal = Math.max(1, Math.min(registeredCapacity, Number(total) || registeredCapacity));
+  const available = mapped?.available ?? trip.availableSeats ?? safeTotal;
+  return {
+    total: safeTotal,
+    available: Math.max(0, Math.min(safeTotal, Number(available) || 0)),
+    registeredCapacity,
+  };
 }
 function getAdvanceStep(trip) {
   if (trip?.status === 'BOARDING') return { next: 'DEPARTING', label: 'Ready to depart', hint: 'Tap once all passengers are seated.' };
@@ -333,11 +338,52 @@ function ProgressCard({ trip, busy, error, delayMinutes, onAdvance, onShowQr, on
   const legacy = trip.status === 'QUEUED';
   return <Card className="space-y-4 p-4" aria-label="Trip progress"><h2 className="text-lg font-extrabold tracking-tight">Trip progress</h2>{!legacy && <Stepper trip={trip} />}{legacy && <Notice tone="warn">This trip still has an old QUEUED status. Ask the dispatcher to refresh the trip's terminal status.</Notice>}{trip.status === 'DELAYED' && <Notice tone="warn">Trip marked as delayed. Contact your dispatcher to resume.</Notice>}{!legacy && step && <div><Btn variant="primary" size="lg" className="w-full" disabled={busy} onClick={() => onAdvance(step.next)}>{busy ? <><Spinner />Updating…</> : step.label}</Btn><p className="c-muted mt-2 text-center text-sm font-medium">{step.hint}</p></div>}{!legacy && qr && <div className="space-y-2"><Notice tone={direction === 'RETURN' ? 'warn' : 'info'}>{direction === 'RETURN' ? 'Ready to leave the terminal. Show your QR code to the dispatcher to record your exit.' : 'You are on the way to the terminal. Show your QR code when you arrive so boarding can begin.'}</Notice><Btn variant="primary" size="lg" className="w-full" onClick={onShowQr}><Icon name="qr" />{direction === 'RETURN' ? 'Show exit QR code' : 'Show check-in QR code'}</Btn></div>}{!legacy && canFinish && <div className="chip-ok rounded-2xl p-4 text-center"><p className="font-extrabold">Heading to {legDestination(trip)}</p><p className="mt-1 text-sm font-medium">Finish the trip once passengers have arrived and gotten off.</p><Btn variant="primary" size="lg" className="mt-3 w-full" disabled={busy} onClick={onFinish}>{busy ? <><Spinner />Finishing…</> : <><Icon name="flag" />Finish trip</>}</Btn></div>}{error && <Notice>{error}</Notice>}{DELAY_STATUSES.includes(trip.status) && <Btn className="w-full" onClick={onOpenDelay}><Icon name="clock" />Report a delay{delayMinutes > 0 && <span className="chip-warn num rounded-full px-2 py-0.5 text-xs">+{delayMinutes} min</span>}</Btn>}</Card>;
 }
+
+// Seat availability and temporary capacity controls. Reducing capacity preserves
+// the current occupied-seat count; the backend rejects any invalid/stale request.
 function SeatCard({ seats, saving, onChange }) {
   const percentage = seats.total > 0 ? Math.round(seats.available / seats.total * 100) : 0;
   const bar = percentage > 50 ? 'var(--ok)' : percentage > 25 ? 'var(--warn)' : 'var(--bad)';
-  const round = 'ui-btn flex h-16 w-16 items-center justify-center rounded-full text-4xl font-extrabold';
-  return <Card className="p-4" aria-label="Seat availability"><div className="flex items-center justify-between gap-3"><h2 className="text-lg font-extrabold">Seats</h2>{saving ? <span className="c-muted flex items-center gap-1.5 text-xs font-bold"><Spinner className="h-3 w-3" />Saving</span> : <span className="c-muted text-xs font-semibold">Saved automatically</span>}</div><div className="flex items-center justify-center gap-5 py-5"><button type="button" className={`${round} b-default`} aria-label="Mark one seat taken" onClick={() => onChange((current) => ({ ...current, available: Math.max(0, current.available - 1) }))}>−</button><div className="w-32 text-center" aria-live="polite"><p className={`num text-6xl leading-none ${seats.available === 0 ? 'c-bad' : ''}`}>{seats.available}</p><p className="c-muted mt-1.5 text-sm font-bold">of <span className="num">{seats.total}</span> free</p></div><button type="button" className={`${round} b-primary`} aria-label="Free up one seat" onClick={() => onChange((current) => ({ ...current, available: Math.min(current.total, current.available + 1) }))}>+</button></div><div className="h-2 overflow-hidden rounded-full" style={{ background: 'var(--neutral-bg)' }}><div className="h-full rounded-full transition-all" style={{ width: `${percentage}%`, background: bar }} /></div>{seats.available === 0 && <p className="c-bad mt-2 text-center text-sm font-bold">Van is full</p>}<p className="c-muted mt-4 text-xs font-medium">Seat availability resets to your van's registered capacity when the dispatcher checks you in.</p></Card>;
+  const occupied = Math.max(0, seats.total - seats.available);
+  const round = 'ui-btn flex h-12 w-12 items-center justify-center rounded-full text-3xl font-extrabold disabled:cursor-not-allowed';
+  const changeAvailable = (delta) => onChange((current) => ({
+    ...current,
+    available: Math.max(0, Math.min(current.total, current.available + delta)),
+  }));
+  const changeCapacity = (delta) => onChange((current) => {
+    const currentOccupied = Math.max(0, current.total - current.available);
+    const nextTotal = Math.max(1, Math.min(current.registeredCapacity, current.total + delta));
+    return {
+      ...current,
+      total: nextTotal,
+      available: Math.max(0, nextTotal - currentOccupied),
+    };
+  });
+  const canReduceCapacity = seats.total > occupied && seats.total > 1;
+  const canIncreaseCapacity = seats.total < seats.registeredCapacity;
+  return <Card className="space-y-4 p-4" aria-label="Seat availability and temporary van capacity">
+    <div className="flex items-center justify-between gap-3"><h2 className="text-lg font-extrabold">Seats and capacity</h2>{saving ? <span className="c-muted flex items-center gap-1.5 text-xs font-bold"><Spinner className="h-3 w-3" />Saving</span> : <span className="c-muted text-xs font-semibold">Saved automatically</span>}</div>
+    <div className="ui-soft rounded-2xl p-3">
+      <div className="flex items-center justify-between gap-2"><div><p className="font-extrabold">Temporary trip capacity</p><p className="c-muted text-xs font-medium">Registered maximum: {seats.registeredCapacity}</p></div><Chip tone="info">Trip only</Chip></div>
+      <div className="mt-3 flex items-center justify-center gap-5">
+        <button type="button" className={`${round} b-default`} aria-label="Reduce temporary capacity by one" disabled={!canReduceCapacity || saving} onClick={() => changeCapacity(-1)}><Icon name="minus" className="h-5 w-5" /></button>
+        <div className="w-24 text-center" aria-live="polite"><p className="num text-5xl leading-none">{seats.total}</p><p className="c-muted mt-1 text-xs font-bold">temporary seats</p></div>
+        <button type="button" className={`${round} b-primary`} aria-label="Increase temporary capacity by one" disabled={!canIncreaseCapacity || saving} onClick={() => changeCapacity(1)}><Icon name="plus" className="h-5 w-5" /></button>
+      </div>
+      <p className="c-muted mt-2 text-center text-xs font-medium">You may lower the capacity only when it still covers the seats already occupied.</p>
+    </div>
+    <div>
+      <div className="flex items-center justify-between"><p className="font-extrabold">Available seats</p><span className="c-muted text-xs font-semibold">{occupied} occupied</span></div>
+      <div className="flex items-center justify-center gap-5 py-4">
+        <button type="button" className={`${round} b-default`} aria-label="Mark one seat taken" disabled={seats.available <= 0 || saving} onClick={() => changeAvailable(-1)}>−</button>
+        <div className="w-24 text-center" aria-live="polite"><p className={`num text-5xl leading-none ${seats.available === 0 ? 'c-bad' : ''}`}>{seats.available}</p><p className="c-muted mt-1 text-xs font-bold">of {seats.total} free</p></div>
+        <button type="button" className={`${round} b-primary`} aria-label="Free up one seat" disabled={seats.available >= seats.total || saving} onClick={() => changeAvailable(1)}><Icon name="plus" className="h-5 w-5" /></button>
+      </div>
+      <div className="h-2 overflow-hidden rounded-full" style={{ background: 'var(--neutral-bg)' }}><div className="h-full rounded-full transition-all" style={{ width: `${percentage}%`, background: bar }} /></div>
+      {seats.available === 0 && <p className="c-bad mt-2 text-center text-sm font-bold">Van is full</p>}
+    </div>
+    <p className="c-muted text-xs font-medium">Capacity changes apply to this trip only. Your van's registered capacity is never changed and is restored automatically when the trip is completed or cancelled.</p>
+  </Card>;
 }
 
 const markerCache = new Map();
@@ -441,9 +487,6 @@ export default function DriverDashboard() {
       setTripMeta((previous) => { const ids = new Set(list.map((trip) => trip.id)); return Object.fromEntries(Object.entries(previous).filter(([id]) => ids.has(id))); });
 
       // /trips/my-trips includes driver.contactNumber and driver.contactNumbers.
-      // Use that authoritative registration record as well as the separate
-      // contact-list endpoint. This avoids losing the phone when the login
-      // response or the contact-list endpoint omits the registration field.
       const tripDriver = list.map((trip) => trip?.driver).find((driver) =>
         cleanContactNumber(driver?.contactNumber) ||
         (Array.isArray(driver?.contactNumbers) && driver.contactNumbers.length > 0),
@@ -471,14 +514,8 @@ export default function DriverDashboard() {
       const response = await apiClient.get('/trips/live', { signal });
       const list = Array.isArray(response.data) ? response.data : [];
       setFleetTrips(list);
-
-      // The public live-trip response also includes driver.contactNumber.
-      // Use the signed-in driver's own trip (including today's completed
-      // trip) as another source when the profile/contact-list endpoint omits it.
       const currentUserId = userIdRef.current ?? getStoredUserId();
-      const ownTrip = list.find((trip) =>
-        currentUserId && (trip.driverId === currentUserId || trip.driver?.id === currentUserId),
-      );
+      const ownTrip = list.find((trip) => currentUserId && (trip.driverId === currentUserId || trip.driver?.id === currentUserId));
       const ownDriver = ownTrip?.driver;
       if (ownDriver) {
         const registeredNumber = cleanContactNumber(ownDriver.contactNumber);
@@ -489,7 +526,6 @@ export default function DriverDashboard() {
           persistContactNumbersLocally(ownNumbers, registeredNumber);
         }
       }
-
       setFleetLiveData((previous) => {
         const next = { ...previous };
         for (const trip of list) {
@@ -507,44 +543,19 @@ export default function DriverDashboard() {
       const payload = response.data ?? {};
       const storedUser = readStoredUser() ?? {};
       const tripDriver = tripsRef.current.map((trip) => trip?.driver).find(Boolean);
-      const apiNumbers = Array.isArray(payload)
-        ? payload
-        : payload.contactNumbers ?? payload.numbers ?? [];
-      // The separate endpoint may only return additional numbers. Preserve
-      // the registration value already obtained from /trips/my-trips and
-      // never let an empty endpoint response clear the primary phone.
-      const primaryNumber =
-        cleanContactNumber(payload.contactNumber) ||
-        cleanContactNumber(payload.primaryContactNumber) ||
-        cleanContactNumber(payload.user?.contactNumber) ||
-        cleanContactNumber(payload.driver?.contactNumber) ||
-        cleanContactNumber(tripDriver?.contactNumber) ||
-        cleanContactNumber(storedUser.contactNumber);
-      const numbers = mergeContactNumbers(
-        primaryNumber,
-        apiNumbers,
-        payload.driver?.contactNumbers,
-        tripDriver?.contactNumbers,
-        storedUser.contactNumbers
-      );
+      const apiNumbers = Array.isArray(payload) ? payload : payload.contactNumbers ?? payload.numbers ?? [];
+      const primaryNumber = cleanContactNumber(payload.contactNumber) || cleanContactNumber(payload.primaryContactNumber) || cleanContactNumber(payload.user?.contactNumber) || cleanContactNumber(payload.driver?.contactNumber) || cleanContactNumber(tripDriver?.contactNumber) || cleanContactNumber(storedUser.contactNumber);
+      const numbers = mergeContactNumbers(primaryNumber, apiNumbers, payload.driver?.contactNumbers, tripDriver?.contactNumbers, storedUser.contactNumbers);
       setRegisteredContactNumber((previous) => primaryNumber || previous);
       setContactNumbers((previous) => mergeContactNumbers(primaryNumber, numbers, previous));
       persistContactNumbersLocally(numbers, primaryNumber);
     } catch (err) {
       if (err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
         console.warn('[DriverDashboard] contact numbers fetch failed:', err?.message);
-        // Keep the registration phone visible even when the optional list API
-        // is temporarily unavailable.
         const storedUser = readStoredUser() ?? {};
         const tripDriver = tripsRef.current.map((trip) => trip?.driver).find(Boolean);
-        const primaryNumber =
-          cleanContactNumber(tripDriver?.contactNumber) ||
-          cleanContactNumber(storedUser.contactNumber);
-        const fallbackNumbers = mergeContactNumbers(
-          primaryNumber,
-          tripDriver?.contactNumbers,
-          storedUser.contactNumbers,
-        );
+        const primaryNumber = cleanContactNumber(tripDriver?.contactNumber) || cleanContactNumber(storedUser.contactNumber);
+        const fallbackNumbers = mergeContactNumbers(primaryNumber, tripDriver?.contactNumbers, storedUser.contactNumbers);
         setRegisteredContactNumber((previous) => primaryNumber || previous);
         setContactNumbers((previous) => mergeContactNumbers(primaryNumber, fallbackNumbers, previous));
         persistContactNumbersLocally(fallbackNumbers, primaryNumber);
@@ -589,15 +600,32 @@ export default function DriverDashboard() {
     seatTimersRef.current[tripId] = setTimeout(async () => {
       setSeatSaving(true);
       try {
-        await apiClient.patch(`/trips/${tripId}/seats`, { availableSeats: seats.available, totalSeats: seats.total, direction });
-      } catch (err) { console.warn('[DriverDashboard] seat update failed:', err?.response?.data?.error ?? err?.message); }
-      finally { setSeatSaving(false); delete seatTimersRef.current[tripId]; }
+        const response = await apiClient.patch(`/trips/${tripId}/seats`, {
+          availableSeats: seats.available,
+          totalSeats: seats.total,
+          direction,
+        });
+        const saved = response.data ?? {};
+        if (typeof saved.totalSeats === 'number' && typeof saved.availableSeats === 'number') {
+          setSeatMap((previous) => ({ ...previous, [tripId]: { ...previous[tripId], total: saved.totalSeats, available: saved.availableSeats } }));
+          setTrips((previous) => previous.map((trip) => trip.id === tripId ? { ...trip, totalSeats: saved.totalSeats, availableSeats: saved.availableSeats } : trip));
+        }
+      } catch (err) {
+        console.warn('[DriverDashboard] seat update failed:', err?.response?.data?.error ?? err?.message);
+        setStatusError(err?.response?.data?.error ?? 'Could not save seat or capacity changes. Refresh your trip and try again.');
+        setSeatMap((previous) => { const next = { ...previous }; delete next[tripId]; return next; });
+        fetchMyTrips(undefined, { silent: true });
+      } finally { setSeatSaving(false); delete seatTimersRef.current[tripId]; }
     }, SEAT_PERSIST_DEBOUNCE_MS);
-  }, []);
+  }, [fetchMyTrips]);
   const changeSeats = useCallback((trip, updater) => {
     const next = updater(getSeats(trip, seatMapRef.current));
-    setSeatMap((previous) => ({ ...previous, [trip.id]: next }));
-    persistSeats(trip.id, next, trip.direction);
+    const registeredCapacity = Number(trip?.van?.capacity ?? next.registeredCapacity ?? next.total);
+    const safeTotal = Math.max(1, Math.min(registeredCapacity, Number(next.total) || 1));
+    const safeAvailable = Math.max(0, Math.min(safeTotal, Number(next.available) || 0));
+    const normalized = { ...next, total: safeTotal, available: safeAvailable, registeredCapacity };
+    setSeatMap((previous) => ({ ...previous, [trip.id]: normalized }));
+    persistSeats(trip.id, normalized, trip.direction);
   }, [persistSeats]);
 
   const flushBuffer = useCallback(async () => {
@@ -625,12 +653,7 @@ export default function DriverDashboard() {
 
   const stopLocationSharing = useCallback(() => {
     const tripIds = activeIdsRef.current;
-    // Notify the authenticated backend immediately so the public map removes
-    // this van's marker instead of leaving it at an old/fallback position.
-    // The backend checks the JWT owner for every trip ID before clearing it.
-    if (socket.connected && tripIds.length > 0) {
-      socket.emit('driver_location_stopped', { tripIds });
-    }
+    if (socket.connected && tripIds.length > 0) socket.emit('driver_location_stopped', { tripIds });
     if (watchIdRef.current !== null) { navigator.geolocation?.clearWatch(watchIdRef.current); watchIdRef.current = null; }
     clearInterval(heartbeatRef.current); heartbeatRef.current = null;
     lastFixRef.current = null; lastSentFixRef.current = null; bufferRef.current = [];
@@ -711,7 +734,7 @@ export default function DriverDashboard() {
       const available = typeof updated.availableSeats === 'number' ? updated.availableSeats : total;
       setSeatMap((previous) => {
         const next = { ...previous };
-        if (typeof total === 'number' && typeof available === 'number') next[updated.id] = { total, available: Math.min(total, Math.max(0, available)) };
+        if (typeof total === 'number' && typeof available === 'number') next[updated.id] = { total, available };
         else delete next[updated.id];
         return next;
       });
@@ -803,13 +826,14 @@ export default function DriverDashboard() {
     };
     const onVanMoved = (data) => { const live = data?.tripId ? toLive(data) : null; if (live) setFleetLiveData((previous) => ({ ...previous, [data.tripId]: live })); };
     const onSeatUpdate = ({ tripId, availableSeats, totalSeats } = {}) => {
-      if (!tripId || typeof availableSeats !== 'number') return;
+      if (!tripId || typeof availableSeats !== 'number' || typeof totalSeats !== 'number') return;
       const own = tripsRef.current.find((trip) => trip.id === tripId); if (!own) return;
       clearTimeout(seatTimersRef.current[tripId]); delete seatTimersRef.current[tripId];
-      const total = typeof totalSeats === 'number' ? totalSeats : own.totalSeats ?? own.van?.capacity ?? 14;
-      const available = Math.min(total, Math.max(0, availableSeats));
-      setSeatMap((previous) => ({ ...previous, [tripId]: { total, available } }));
-      setTrips((previous) => previous.map((trip) => trip.id === tripId ? { ...trip, totalSeats: total, availableSeats: available } : trip));
+      const registeredCapacity = Number(own.van?.capacity ?? totalSeats);
+      const safeTotal = Math.max(1, Math.min(registeredCapacity, totalSeats));
+      const available = Math.min(safeTotal, Math.max(0, availableSeats));
+      setSeatMap((previous) => ({ ...previous, [tripId]: { total: safeTotal, available } }));
+      setTrips((previous) => previous.map((trip) => trip.id === tripId ? { ...trip, totalSeats: safeTotal, availableSeats: available } : trip));
     };
     const onTripDispatched = ({ trip } = {}) => {
       if (!trip?.id) return;
@@ -891,7 +915,7 @@ export default function DriverDashboard() {
         {!selectedTrip ? <Card><EmptyState icon="van" title="Ready to roll?" actions={<Btn variant="primary" size="lg" onClick={() => setStartOpen(true)}><Icon name="plus" />Start a trip</Btn>}>Start a trip when you are ready. Your departure municipality will be taken from your assigned cooperative's registered base.</EmptyState></Card> : <>
           <TripSummaryCard trip={summaryTrip} eta={selectedEta} delayMinutes={selectedMeta?.delay ?? 0} />
           <ProgressCard trip={selectedTrip} busy={busyTripId === selectedTrip.id} error={statusError} delayMinutes={selectedMeta?.delay ?? 0} onAdvance={(next) => handleAdvanceStatus(selectedTrip, next)} onShowQr={() => setQrOpen(true)} onFinish={() => handleAdvanceStatus(selectedTrip, 'COMPLETED')} onOpenDelay={() => setDelayOpen(true)} />
-          {selectedTrip.status === 'BOARDING' && <SeatCard seats={selectedSeats} saving={seatSaving} onChange={(updater) => changeSeats(selectedTrip, updater)} />}
+          {SEAT_EDITABLE_STATUSES.includes(selectedTrip.status) && selectedSeats && <SeatCard seats={selectedSeats} saving={seatSaving} onChange={(updater) => changeSeats(selectedTrip, updater)} />}
         </>}
       </>}
       {tab === 'map' && <FleetMapTab markerGroups={markerGroups} onOpen={setVanInfoId} />}
