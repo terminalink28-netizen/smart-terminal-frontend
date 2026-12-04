@@ -562,21 +562,19 @@ function resolveSeatInfo(trip) {
 function getDriverContacts(driver) {
   if (!driver) return [];
 
-  if (
-    Array.isArray(driver.contactNumbers) &&
-    driver.contactNumbers.length > 0
-  ) {
-    return driver.contactNumbers.filter(Boolean);
-  }
+  // contactNumber is the phone captured during driver registration. Keep it
+  // as the first passenger contact even when additional contactNumbers exist.
+  const registeredNumber =
+    typeof driver.contactNumber === 'string'
+      ? driver.contactNumber.trim()
+      : '';
+  const additionalNumbers = Array.isArray(driver.contactNumbers)
+    ? driver.contactNumbers
+        .filter((number) => typeof number === 'string')
+        .map((number) => number.trim())
+    : [];
 
-  if (
-    typeof driver.contactNumber === 'string' &&
-    driver.contactNumber
-  ) {
-    return [driver.contactNumber];
-  }
-
-  return [];
+  return [...new Set([registeredNumber, ...additionalNumbers].filter(Boolean))];
 }
 
 const getDirection = (trip) =>

@@ -101,14 +101,36 @@ function readStoredUser() {
 }
 const getStoredUserId = () => { const user = readStoredUser(); return user?.id ?? user?.userId ?? null; };
 const getStoredUserName = () => readStoredUser()?.name ?? null;
+function cleanContactNumber(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+function mergeContactNumbers(primaryNumber, ...numberLists) {
+  const merged = [];
+  const add = (value) => {
+    const number = cleanContactNumber(value);
+    if (number && !merged.includes(number)) merged.push(number);
+  };
+  add(primaryNumber);
+  for (const list of numberLists) {
+    if (Array.isArray(list)) list.forEach(add);
+  }
+  return merged.slice(0, MAX_CONTACT_NUMBERS);
+}
+function getStoredRegisteredContactNumber() {
+  const user = readStoredUser();
+  return cleanContactNumber(user?.contactNumber);
+}
 function getStoredContactNumbers() {
   const user = readStoredUser();
-  if (Array.isArray(user?.contactNumbers)) return user.contactNumbers;
-  if (typeof user?.contactNumber === 'string' && user.contactNumber) return [user.contactNumber];
-  return [];
+  return mergeContactNumbers(user?.contactNumber, user?.contactNumbers);
 }
 function persistContactNumbersLocally(numbers) {
-  try { const user = readStoredUser(); if (!user) return; user.contactNumbers = numbers; localStorage.setItem('user', JSON.stringify(user)); } catch { /* ignore */ }
+  try {
+    const user = readStoredUser();
+    if (!user) return;
+    user.contactNumbers = mergeContactNumbers(user.contactNumber, numbers);
+    localStorage.setItem('user', JSON.stringify(user));
+  } catch { /* ignore */ }
 }
 function loadMeta() {
   try { const raw = localStorage.getItem(META_KEY); const value = raw ? JSON.parse(raw) : {}; return value && typeof value === 'object' ? value : {}; } catch { return {}; }
@@ -361,6 +383,7 @@ export default function DriverDashboard() {
   const [fleetTrips, setFleetTrips] = useState([]);
   const [fleetLiveData, setFleetLiveData] = useState({});
   const [contactNumbers, setContactNumbers] = useState(getStoredContactNumbers);
+  const [registeredContactNumber, setRegisteredContactNumber] = useState(getStoredRegisteredContactNumber);
   const [newContactNumber, setNewContactNumber] = useState('');
   const [contactsSaving, setContactsSaving] = useState(false);
   const [contactsError, setContactsError] = useState('');
@@ -437,9 +460,36 @@ export default function DriverDashboard() {
   const fetchContactNumbers = useCallback(async (signal) => {
     try {
       const response = await apiClient.get('/drivers/me/contact-numbers', { signal });
-      const numbers = Array.isArray(response.data?.contactNumbers) ? response.data.contactNumbers : [];
-      setContactNumbers(numbers); persistContactNumbersLocally(numbers);
-    } catch (err) { if (err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') console.warn('[DriverDashboard] contact numbers fetch failed:', err?.message); }
+      const payload = response.data ?? {};
+      const storedUser = readStoredUser() ?? {};
+      // The registration form stores the original phone in User.contactNumber.
+      // Older contact-number records may still have contactNumbers: []. Always
+      // include the registered number first, then merge any additional numbers.
+      const primaryNumber =
+        cleanContactNumber(payload.contactNumber) ||
+        cleanContactNumber(payload.primaryContactNumber) ||
+        cleanContactNumber(payload.user?.contactNumber) ||
+        cleanContactNumber(payload.driver?.contactNumber) ||
+        cleanContactNumber(storedUser.contactNumber);
+      const numbers = mergeContactNumbers(
+        primaryNumber,
+        payload.contactNumbers,
+        storedUser.contactNumbers
+      );
+      setRegisteredContactNumber(primaryNumber);
+      setContactNumbers(numbers);
+      persistContactNumbersLocally(numbers);
+    } catch (err) {
+      if (err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
+        console.warn('[DriverDashboard] contact numbers fetch failed:', err?.message);
+        // Keep the registration phone visible even when the optional list API
+        // is temporarily unavailable.
+        const storedUser = readStoredUser() ?? {};
+        const primaryNumber = cleanContactNumber(storedUser.contactNumber);
+        setRegisteredContactNumber(primaryNumber);
+        setContactNumbers(mergeContactNumbers(primaryNumber, storedUser.contactNumbers));
+      }
+    }
   }, []);
 
   const saveContactNumbers = useCallback(async (nextNumbers, previous) => {
@@ -466,9 +516,13 @@ export default function DriverDashboard() {
   }, [newContactNumber, contactNumbers, saveContactNumbers]);
 
   const handleRemoveContact = useCallback((number) => {
+    if (number === registeredContactNumber) {
+      setContactsError('Your registered phone number is the primary passenger contact and cannot be removed here.');
+      return;
+    }
     const next = contactNumbers.filter((item) => item !== number);
     setContactNumbers(next); setContactsError(''); saveContactNumbers(next, contactNumbers);
-  }, [contactNumbers, saveContactNumbers]);
+  }, [contactNumbers, registeredContactNumber, saveContactNumbers]);
 
   const persistSeats = useCallback((tripId, seats, direction) => {
     clearTimeout(seatTimersRef.current[tripId]);
@@ -774,7 +828,7 @@ export default function DriverDashboard() {
         </>}
       </>}
       {tab === 'map' && <FleetMapTab markerGroups={markerGroups} onOpen={setVanInfoId} />}
-      {tab === 'account' && <div className="space-y-4"><div className="flex items-end justify-between gap-3"><div><h1 className="text-2xl font-extrabold tracking-tight">Contact numbers</h1><p className="c-muted text-sm font-medium">{contactNumbers.length} of {MAX_CONTACT_NUMBERS} shown to passengers</p></div></div>{contactsError && <Notice>{contactsError}</Notice>}<Card className="overflow-hidden">{contactNumbers.length === 0 ? <EmptyState icon="phone" title="No numbers yet">Passengers can see these numbers on the public tracking page to contact you.</EmptyState> : <ul className="ui-divide">{contactNumbers.map((number) => <li key={number} className="flex min-h-[68px] items-center gap-3 px-4 py-3"><span className="chip-primary flex h-11 w-11 shrink-0 items-center justify-center rounded-full"><Icon name="phone" /></span><span className="num min-w-0 flex-1 truncate text-lg">{number}</span><Btn variant="danger" size="sm" onClick={() => handleRemoveContact(number)} disabled={contactsSaving} aria-label={`Remove ${number}`}><Icon name="trash" className="h-4 w-4" /></Btn></li>)}</ul>}</Card><Card className="space-y-3 p-4"><h2 className="font-extrabold">Add a contact number</h2><input type="tel" inputMode="tel" placeholder="09XXXXXXXXX" value={newContactNumber} maxLength={15} onChange={(event) => { setNewContactNumber(event.target.value); setContactsError(''); }} className="ui-input h-12 w-full rounded-xl px-3.5 font-bold tabular-nums" /><Btn variant="primary" size="lg" className="w-full" onClick={handleAddContact} disabled={contactsSaving || contactNumbers.length >= MAX_CONTACT_NUMBERS}>{contactsSaving ? <><Spinner />Saving…</> : 'Add number'}</Btn></Card></div>}
+      {tab === 'account' && <div className="space-y-4"><div className="flex items-end justify-between gap-3"><div><h1 className="text-2xl font-extrabold tracking-tight">Contact numbers</h1><p className="c-muted text-sm font-medium">{contactNumbers.length} of {MAX_CONTACT_NUMBERS} shown to passengers</p></div></div>{contactsError && <Notice>{contactsError}</Notice>}<Card className="overflow-hidden">{contactNumbers.length === 0 ? <EmptyState icon="phone" title="No numbers yet">Your registration phone number will appear here automatically. Passengers can see listed numbers on the public tracking page.</EmptyState> : <ul className="ui-divide">{contactNumbers.map((number) => { const isRegisteredNumber = number === registeredContactNumber; return <li key={number} className="flex min-h-[68px] items-center gap-3 px-4 py-3"><span className="chip-primary flex h-11 w-11 shrink-0 items-center justify-center rounded-full"><Icon name="phone" /></span><span className="min-w-0 flex-1"><span className="num block truncate text-lg">{number}</span>{isRegisteredNumber && <span className="c-muted text-xs font-semibold">Primary number from registration</span>}</span>{isRegisteredNumber ? <span className="c-muted text-xs font-bold">Primary</span> : <Btn variant="danger" size="sm" onClick={() => handleRemoveContact(number)} disabled={contactsSaving} aria-label={`Remove ${number}`}><Icon name="trash" className="h-4 w-4" /></Btn>}</li>; })}</ul>}</Card><Card className="space-y-3 p-4"><h2 className="font-extrabold">Add another contact number</h2><input type="tel" inputMode="tel" placeholder="09XXXXXXXXX" value={newContactNumber} maxLength={15} onChange={(event) => { setNewContactNumber(event.target.value); setContactsError(''); }} className="ui-input h-12 w-full rounded-xl px-3.5 font-bold tabular-nums" /><Btn variant="primary" size="lg" className="w-full" onClick={handleAddContact} disabled={contactsSaving || contactNumbers.length >= MAX_CONTACT_NUMBERS}>{contactsSaving ? <><Spinner />Saving…</> : 'Add number'}</Btn></Card></div>}
     </main>
     <BottomNav tab={tab} onChange={setTab} />
     <StartTripSheet open={startOpen} onStarted={handleTripStarted} onClose={() => setStartOpen(false)} />
