@@ -8,922 +8,272 @@ import { socket } from '../api/socket';
 import QRScannerModal from '../components/QRScannerModal';
 import { VIRAC_HUB, getCoordinatesForDestination } from '../components/townCoordinates';
 
-// Same design system as the admin page: high-contrast elevated flat UI,
-// Plus Jakarta Sans, 16px cards, heavy tabular numbers for seats and ETAs,
-// and a mobile-first bottom-sheet architecture.
-//   Phones : bottom navigation (Terminal / Fleet / Map), a floating Scan QR
-//            button, and every van's details in a bottom sheet.
-//   Desktop: sidebar + map side by side, van details docked at the right.
-// For notched phones, index.html should use:
-//   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-//
-// Terminal flow (matches trip.controller.js):
-//   1. CHECK-IN  — scan an OUTBOUND + DEPARTED (or legacy ARRIVING) van.
-//                  The van is now at the terminal and WAITING (status QUEUED,
-//                  queueCooperativeId = null). It does not join any queue yet.
-//   2. ASSIGN    — the dispatcher chooses which cooperative's queue the van
-//                  joins (PATCH /trips/:id/queue). Straight to BOARDING if that
-//                  queue's boarding slot is free, otherwise QUEUED behind the
-//                  vans already in it. One queue per cooperative; queues never
-//                  block each other.
-//   3. EXIT      — scan a RETURN + DEPARTING van → DEPARTED (van leaves).
-//
-// Everything else is driven by the driver's own buttons. The driver can NOT
-// move a RETURN trip to DEPARTED themselves (that is the exit scan), and
-// cannot COMPLETE an OUTBOUND trip (that is the check-in scan).
-//
-// GET /trips/terminal returns { lanes, pending, cooperatives }.
+// Dispatcher dashboard for automatic cooperative queues.
+// Terminal check-in and exit are both performed by scanning the van's permanent QR.
+// The backend assigns the van to van.cooperativeId, enforces FIFO, and promotes
+// the next eligible van when an exit scan releases the boarding slot.
 
-// ─── Constants ────────────────────────────────────────────────────────────────
-
-const MAP_CENTER          = [13.5820477, 124.2192987];
-const MAP_ZOOM            = 10;
-const SUCCESS_TOAST_TTL   = 4500;
+const MAP_CENTER = [13.5820477, 124.2192987];
+const MAP_ZOOM = 10;
 const REFETCH_INTERVAL_MS = 30_000;
-const GPS_STALE_MS        = 120_000;
-const MOVING_HEADING_KMH  = 4;
-
-const HOME_TERMINAL_NAME  = 'Provincial Integrated Transport Terminal and Business Complex';
+const SUCCESS_TOAST_TTL = 4500;
+const GPS_STALE_MS = 120_000;
+const MOVING_HEADING_KMH = 4;
+const THEME_KEY = 'terminalink_admin_theme';
+const HOME_TERMINAL_NAME = 'Provincial Integrated Transport Terminal and Business Complex';
 const HOME_TERMINAL_SHORT = 'Terminal';
 
-// Adjust if your router mounts createCooperative on a different path.
-const COOPERATIVES_ENDPOINT = '/trips/cooperatives';
-
-// Shared with the admin page so the theme choice carries across pages.
-const THEME_KEY = 'terminalink_admin_theme';
-
 const STATUS_META = {
-  BOARDING:  { label: 'Boarding',  tone: 'ok',     hex: '#059669' },
-  DEPARTING: { label: 'Departing', tone: 'warn',   hex: '#d97706' },
-  DEPARTED:  { label: 'En route',  tone: 'info',   hex: '#2563eb' },
-  ARRIVING:  { label: 'En route',  tone: 'info',   hex: '#2563eb' }, // legacy: shown as en route
-  QUEUED:    { label: 'In queue',  tone: 'violet', hex: '#7c3aed' },
-  DELAYED:   { label: 'Delayed',   tone: 'warn',   hex: '#ea580c' },
+  BOARDING:  { label: 'Boarding', tone: 'ok', hex: '#059669' },
+  DEPARTING: { label: 'Departing', tone: 'warn', hex: '#d97706' },
+  DEPARTED:  { label: 'En route', tone: 'info', hex: '#2563eb' },
+  ARRIVING:  { label: 'En route', tone: 'info', hex: '#2563eb' },
+  QUEUED:    { label: 'In queue', tone: 'violet', hex: '#7c3aed' },
+  DELAYED:   { label: 'Delayed', tone: 'warn', hex: '#ea580c' },
 };
-const PENDING_META = { label: 'Needs queue', tone: 'warn', hex: '#d97706' };
-const statusMeta = (s) => STATUS_META[s] ?? STATUS_META.DEPARTED;
+const statusMeta = (status) => STATUS_META[status] ?? STATUS_META.DEPARTED;
 const STATUS_PRIORITY = ['DEPARTED', 'ARRIVING', 'DEPARTING', 'DELAYED', 'BOARDING', 'QUEUED'];
-
 const TABS = [
   { id: 'terminal', label: 'Terminal', icon: 'building' },
-  { id: 'fleet',    label: 'Fleet',    icon: 'van' },
-  { id: 'map',      label: 'Map',      icon: 'map' },
+  { id: 'fleet', label: 'Fleet', icon: 'van' },
+  { id: 'map', label: 'Map', icon: 'map' },
 ];
-
-// ─── Theme (identical tokens to the admin page) ───────────────────────────────
 
 const THEME_CSS = `
 @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
-.ui-root{
-  --bg:#F2F4F7;--surface:#FFFFFF;--surface-2:#F6F8FA;--text:#0B1220;--muted:#475467;--line:#E4E7EC;
-  --primary:#00873D;--on-primary:#FFFFFF;--primary-bg:#E3F5EA;
-  --ok:#067647;--ok-bg:#E3F5EA;--warn:#B54708;--warn-bg:#FFF1DB;--bad:#B42318;--bad-bg:#FEE9E7;
-  --info:#175CD3;--info-bg:#E6EEFD;--violet:#5925DC;--violet-bg:#EEE9FE;--neutral-bg:#EAECF0;
-  --bad-solid:#C0182B;--on-bad:#FFFFFF;
-  --shadow:0 1px 2px rgba(16,24,40,.06),0 4px 14px rgba(16,24,40,.08);
-  --scrim:rgba(11,18,32,.5);
-  font-family:'Plus Jakarta Sans',Inter,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
-  background:var(--bg);color:var(--text);color-scheme:light;
-  -webkit-tap-highlight-color:transparent;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;
-}
-.ui-root[data-theme="dark"]{
-  --bg:#0B0F14;--surface:#151B23;--surface-2:#1B232D;--text:#F4F6F8;--muted:#A9B3C1;--line:#2A3441;
-  --primary:#3DD879;--on-primary:#04210F;--primary-bg:#11301E;
-  --ok:#5EE09A;--ok-bg:#11301E;--warn:#FDB35C;--warn-bg:#3A2610;--bad:#FF8F85;--bad-bg:#3D1613;
-  --info:#8DB8FF;--info-bg:#14264A;--violet:#BDA8FF;--violet-bg:#2A1F55;--neutral-bg:#222B37;
-  --bad-solid:#FF6B5E;--on-bad:#2A0805;
-  --shadow:0 1px 2px rgba(0,0,0,.4),0 4px 14px rgba(0,0,0,.35);
-  --scrim:rgba(0,0,0,.65);color-scheme:dark;
-}
-.ui-root *:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
-.num{font-variant-numeric:tabular-nums;font-weight:800;letter-spacing:-.02em}
-
-.ui-card{background:var(--surface);box-shadow:var(--shadow)}
-.ui-soft{background:var(--surface-2)}
-.ui-line{border-color:var(--line)}
-.ui-divide>*+*{border-top:1px solid var(--line)}
-.c-muted{color:var(--muted)}.c-primary{color:var(--primary)}.c-ok{color:var(--ok)}.c-warn{color:var(--warn)}
-.c-bad{color:var(--bad)}.c-info{color:var(--info)}.c-violet{color:var(--violet)}
-.chip-ok{background:var(--ok-bg);color:var(--ok)}.chip-warn{background:var(--warn-bg);color:var(--warn)}
-.chip-bad{background:var(--bad-bg);color:var(--bad)}.chip-info{background:var(--info-bg);color:var(--info)}
-.chip-violet{background:var(--violet-bg);color:var(--violet)}.chip-muted{background:var(--neutral-bg);color:var(--muted)}
-.chip-primary{background:var(--primary-bg);color:var(--primary)}
-
-.ui-btn{border:1.5px solid transparent;transition:background .15s,filter .15s,transform .1s;touch-action:manipulation}
-.ui-btn:active:not(:disabled){transform:scale(.98)}
-.ui-btn:disabled{opacity:.5;cursor:not-allowed}
-.b-default{background:var(--surface);color:var(--text);border-color:var(--line)}
-.b-primary{background:var(--primary);color:var(--on-primary)}
-.b-danger{background:var(--bad-bg);color:var(--bad)}
-.b-ghost{background:transparent;color:var(--text)}
-@media (hover:hover){
-  .b-default:hover:not(:disabled),.b-ghost:hover:not(:disabled){background:var(--surface-2)}
-  .b-primary:hover:not(:disabled){filter:brightness(.92)}
-  .ui-row:hover:not(:disabled){background:var(--surface-2)}
-}
-.ui-row{transition:background .12s}
-.ui-row:active:not(:disabled){background:var(--surface-2)}
-.ui-row:disabled{opacity:.55;cursor:not-allowed}
-.ui-input{background:var(--surface);color:var(--text);border:1.5px solid var(--line);outline:none}
-.ui-input:focus{border-color:var(--primary)}
-
-.ui-header{background:var(--surface);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
-.ui-nav{background:var(--surface);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);box-shadow:0 -4px 14px rgba(16,24,40,.06)}
-.ui-pad{padding-left:max(1rem,env(safe-area-inset-left));padding-right:max(1rem,env(safe-area-inset-right))}
-.ui-toast{background:var(--text);color:var(--surface);box-shadow:var(--shadow)}
-.ui-toast-pos{top:calc(env(safe-area-inset-top,0px) + 4.25rem)}
-.van-marker{transition:transform 1.2s linear}
-.ui-map-overlay{background:var(--surface);box-shadow:var(--shadow)}
-
-/* Bottom sheet: slides up on phones, centred dialog from 768px, docked panel from 1024px */
-@keyframes sheet-up{from{transform:translateY(100%)}to{transform:none}}
-@keyframes fade-in{from{opacity:0}to{opacity:1}}
-@keyframes pop-in{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:none}}
-.sheet-scrim{background:var(--scrim);animation:fade-in .18s ease-out}
-.sheet-panel{background:var(--surface);box-shadow:0 -10px 40px rgba(16,24,40,.22);max-height:92vh;max-height:92dvh;animation:sheet-up .26s cubic-bezier(.2,.8,.2,1)}
-.sheet-handle{touch-action:none;cursor:grab}
-.sheet-bar{background:var(--line);filter:brightness(.85)}
-.sheet-safe{padding-bottom:calc(.75rem + env(safe-area-inset-bottom))}
-@media (min-width:768px){
-  .sheet-panel{box-shadow:0 24px 64px rgba(16,24,40,.28);max-height:88vh;max-height:88dvh;animation:pop-in .18s ease-out}
-  .sheet-safe{padding-bottom:1rem}
-}
-@media (min-width:1024px){
-  .sheet-dock-wrap{background:transparent!important;pointer-events:none;align-items:flex-start!important;justify-content:flex-end!important;padding:1rem!important}
-  .sheet-dock-wrap .sheet-panel{pointer-events:auto;max-width:24rem!important;margin-top:4.25rem;max-height:calc(100dvh - 7rem);box-shadow:0 12px 40px rgba(16,24,40,.22)}
-}
-@media (prefers-reduced-motion:reduce){
-  .sheet-scrim,.sheet-panel{animation:none}
-  .ui-btn,.van-marker{transition:none}
-}
+.ui-root{--bg:#F2F4F7;--surface:#fff;--surface-2:#F6F8FA;--text:#0B1220;--muted:#475467;--line:#E4E7EC;--primary:#00873D;--on-primary:#fff;--primary-bg:#E3F5EA;--ok:#067647;--ok-bg:#E3F5EA;--warn:#B54708;--warn-bg:#FFF1DB;--bad:#B42318;--bad-bg:#FEE9E7;--info:#175CD3;--info-bg:#E6EEFD;--violet:#5925DC;--violet-bg:#EEE9FE;--neutral-bg:#EAECF0;--shadow:0 1px 2px rgba(16,24,40,.06),0 4px 14px rgba(16,24,40,.08);--scrim:rgba(11,18,32,.5);font-family:'Plus Jakarta Sans',Inter,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--text);color-scheme:light;-webkit-tap-highlight-color:transparent;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;}
+.ui-root[data-theme="dark"]{--bg:#0B0F14;--surface:#151B23;--surface-2:#1B232D;--text:#F4F6F8;--muted:#A9B3C1;--line:#2A3441;--primary:#3DD879;--on-primary:#04210F;--primary-bg:#11301E;--ok:#5EE09A;--ok-bg:#11301E;--warn:#FDB35C;--warn-bg:#3A2610;--bad:#FF8F85;--bad-bg:#3D1613;--info:#8DB8FF;--info-bg:#14264A;--violet:#BDA8FF;--violet-bg:#2A1F55;--neutral-bg:#222B37;--shadow:0 1px 2px rgba(0,0,0,.4),0 4px 14px rgba(0,0,0,.35);--scrim:rgba(0,0,0,.65);color-scheme:dark;}
+.ui-root *:focus-visible{outline:2px solid var(--primary);outline-offset:2px}.num{font-variant-numeric:tabular-nums;font-weight:800;letter-spacing:-.02em}.ui-card{background:var(--surface);box-shadow:var(--shadow)}.ui-soft{background:var(--surface-2)}.ui-line{border-color:var(--line)}.c-muted{color:var(--muted)}.c-primary{color:var(--primary)}.c-ok{color:var(--ok)}.c-warn{color:var(--warn)}.c-bad{color:var(--bad)}.c-info{color:var(--info)}.c-violet{color:var(--violet)}
+.chip-ok{background:var(--ok-bg);color:var(--ok)}.chip-warn{background:var(--warn-bg);color:var(--warn)}.chip-bad{background:var(--bad-bg);color:var(--bad)}.chip-info{background:var(--info-bg);color:var(--info)}.chip-violet{background:var(--violet-bg);color:var(--violet)}.chip-muted{background:var(--neutral-bg);color:var(--muted)}.chip-primary{background:var(--primary-bg);color:var(--primary)}
+.ui-btn{border:1.5px solid transparent;transition:background .15s,filter .15s,transform .1s;touch-action:manipulation}.ui-btn:active:not(:disabled){transform:scale(.98)}.ui-btn:disabled{opacity:.5;cursor:not-allowed}.b-default{background:var(--surface);color:var(--text);border-color:var(--line)}.b-primary{background:var(--primary);color:var(--on-primary)}.b-ghost{background:transparent;color:var(--text)}
+@media(hover:hover){.b-default:hover:not(:disabled),.b-ghost:hover:not(:disabled){background:var(--surface-2)}.b-primary:hover:not(:disabled){filter:brightness(.92)}.ui-row:hover:not(:disabled){background:var(--surface-2)}}.ui-row{transition:background .12s}.ui-row:active:not(:disabled){background:var(--surface-2)}.ui-row:disabled{opacity:.55;cursor:not-allowed}.ui-input{background:var(--surface);color:var(--text);border:1.5px solid var(--line);outline:none}.ui-input:focus{border-color:var(--primary)}
+.ui-header{background:var(--surface);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}.ui-nav{background:var(--surface);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);box-shadow:0 -4px 14px rgba(16,24,40,.06)}.ui-pad{padding-left:max(1rem,env(safe-area-inset-left));padding-right:max(1rem,env(safe-area-inset-right))}.ui-toast{background:var(--text);color:var(--surface);box-shadow:var(--shadow)}.ui-toast-pos{top:calc(env(safe-area-inset-top,0px) + 4.25rem)}.van-marker{transition:transform 1.2s linear}.ui-map-overlay{background:var(--surface);box-shadow:var(--shadow)}
+@keyframes sheet-up{from{transform:translateY(100%)}to{transform:none}}@keyframes fade-in{from{opacity:0}to{opacity:1}}@keyframes pop-in{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:none}}.sheet-scrim{background:var(--scrim);animation:fade-in .18s ease-out}.sheet-panel{background:var(--surface);box-shadow:0 -10px 40px rgba(16,24,40,.22);max-height:92vh;max-height:92dvh;animation:sheet-up .26s cubic-bezier(.2,.8,.2,1)}.sheet-handle{touch-action:none;cursor:grab}.sheet-bar{background:var(--line);filter:brightness(.85)}.sheet-safe{padding-bottom:calc(.75rem + env(safe-area-inset-bottom))}
+@media(min-width:768px){.sheet-panel{box-shadow:0 24px 64px rgba(0,0,0,.28);max-height:88vh;max-height:88dvh;animation:pop-in .18s ease-out}.sheet-safe{padding-bottom:1rem}}@media(min-width:1024px){.sheet-dock-wrap{background:transparent!important;pointer-events:none;align-items:flex-start!important;justify-content:flex-end!important;padding:1rem!important}.sheet-dock-wrap .sheet-panel{pointer-events:auto;max-width:24rem!important;margin-top:4.25rem;max-height:calc(100dvh - 7rem);box-shadow:0 12px 40px rgba(0,0,0,.22)}}@media(prefers-reduced-motion:reduce){.sheet-scrim,.sheet-panel{animation:none}.ui-btn,.van-marker{transition:none}}
 `;
 
-// ─── Icons ────────────────────────────────────────────────────────────────────
-
 const VAN_PATH = 'M3 16V7a1 1 0 011-1h9l5 5h2a1 1 0 011 1v4M3 16h2m12 0h-6M7 18a1.5 1.5 0 100-3 1.5 1.5 0 000 3zM17 18a1.5 1.5 0 100-3 1.5 1.5 0 000 3z';
-
 const ICONS = {
-  van:      VAN_PATH,
+  van: VAN_PATH,
   building: 'M4 21V5a1 1 0 011-1h8a1 1 0 011 1v16M14 9h5a1 1 0 011 1v11M3 21h18M8 8h2M8 12h2M8 16h2',
-  map:      'M9 4l-6 2v14l6-2 6 2 6-2V4l-6 2-6-2zM9 4v14M15 6v14',
-  scan:     'M4 8V6a2 2 0 012-2h2M16 4h2a2 2 0 012 2v2M20 16v2a2 2 0 01-2 2h-2M8 20H6a2 2 0 01-2-2v-2M4 12h16',
-  chevron:  'M9 6l6 6-6 6',
-  sun:      'M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4M12 16a4 4 0 100-8 4 4 0 000 8z',
-  moon:     'M20 14.5A8 8 0 019.5 4 8 8 0 1020 14.5z',
-  logout:   'M15 4h3a2 2 0 012 2v12a2 2 0 01-2 2h-3M10 8l-4 4 4 4M6 12h10',
-  x:        'M6 6l12 12M18 6L6 18',
-  check:    'M5 13l4 4L19 7',
-  alert:    'M12 9v4M12 17h.01M10.3 4l-8 14a2 2 0 001.7 3h16a2 2 0 001.7-3l-8-14a2 2 0 00-3.4 0z',
-  phone:    'M5 4h4l2 5-2.5 1.5a11 11 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2z',
-  locate:   'M12 2v3M12 19v3M2 12h3M19 12h3M12 17a5 5 0 100-10 5 5 0 000 10z',
-  signal:   'M5 19v-3M10 19v-7M15 19V9M20 19V5',
-  plus:     'M12 5v14M5 12h14',
-  swap:     'M7 4L3 8l4 4M3 8h14M17 20l4-4-4-4M21 16H7',
+  map: 'M9 4l-6 2v14l6-2 6 2 6-2V4l-6 2-6-2zM9 4v14M15 6v14',
+  scan: 'M4 8V6a2 2 0 012-2h2M16 4h2a2 2 0 012 2v2M20 16v2a2 2 0 01-2 2h-2M8 20H6a2 2 0 01-2-2v-2M4 12h16',
+  chevron: 'M9 6l6 6-6 6', sun: 'M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4M12 16a4 4 0 100-8 4 4 0 000 8z',
+  moon: 'M20 14.5A8 8 0 019.5 4 8 8 0 1020 14.5z', logout: 'M15 4h3a2 2 0 012 2v12a2 2 0 01-2 2h-3M10 8l-4 4 4 4M6 12h10',
+  x: 'M6 6l12 12M18 6L6 18', check: 'M5 13l4 4L19 7', alert: 'M12 9v4M12 17h.01M10.3 4l-8 14a2 2 0 001.7 3h16a2 2 0 001.7-3l-8-14a2 2 0 00-3.4 0z',
+  phone: 'M5 4h4l2 5-2.5 1.5a11 11 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2z', locate: 'M12 2v3M12 19v3M2 12h3M19 12h3M12 17a5 5 0 100-10 5 5 0 000 10z',
 };
 
 function Icon({ name, className = 'h-5 w-5' }) {
-  return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
-      strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
-      <path d={ICONS[name]} />
-    </svg>
-  );
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true"><path d={ICONS[name]} /></svg>;
 }
 
-// ─── Map icons: every marker is a van ─────────────────────────────────────────
-
 const markerCache = new Map();
-function getVanMarkerIcon(status, heading, selected, pending = false) {
+function getVanMarkerIcon(status, heading, selected) {
   const bucket = typeof heading === 'number' ? (Math.round(heading / 30) * 30) % 360 : null;
-  const key = `${status}|${bucket ?? 'n'}|${selected}|${pending}`;
+  const key = `${status}|${bucket ?? 'n'}|${selected}`;
   if (markerCache.has(key)) return markerCache.get(key);
-
-  const { hex } = pending ? PENDING_META : statusMeta(status);
+  const { hex } = statusMeta(status);
   const size = selected ? 44 : 36;
   const glyph = selected ? 24 : 20;
-  const pointer = bucket === null ? '' : `
-    <div style="position:absolute;inset:-8px;transform:rotate(${bucket}deg)">
-      <div style="position:absolute;left:50%;top:-3px;margin-left:-6px;width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-bottom:10px solid ${hex}"></div>
-    </div>`;
-
+  const pointer = bucket === null ? '' : `<div style="position:absolute;inset:-8px;transform:rotate(${bucket}deg)"><div style="position:absolute;left:50%;top:-3px;margin-left:-6px;width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-bottom:10px solid ${hex}"></div></div>`;
   const icon = L.divIcon({
     className: 'van-marker',
-    html: `<div style="position:relative;width:${size}px;height:${size}px">${pointer}
-      <div style="width:100%;height:100%;border-radius:50%;background:${hex};border:3px solid #fff;display:flex;align-items:center;justify-content:center;box-shadow:${selected ? `0 0 0 4px ${hex}40,` : ''}0 3px 10px rgba(15,23,42,.4)">
-        <svg viewBox="0 0 24 24" width="${glyph}" height="${glyph}" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${VAN_PATH}"/></svg>
-      </div></div>`,
-    iconSize: [size, size],
-    iconAnchor: [size / 2, size / 2],
+    html: `<div style="position:relative;width:${size}px;height:${size}px">${pointer}<div style="width:100%;height:100%;border-radius:50%;background:${hex};border:3px solid #fff;display:flex;align-items:center;justify-content:center;box-shadow:${selected ? `0 0 0 4px ${hex}40,` : ''}0 3px 10px rgba(15,23,42,.4)"><svg viewBox="0 0 24 24" width="${glyph}" height="${glyph}" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${VAN_PATH}"/></svg></div></div>`,
+    iconSize: [size, size], iconAnchor: [size / 2, size / 2],
   });
   markerCache.set(key, icon);
   return icon;
 }
+const hubIcon = L.divIcon({ className: '', html: `<div style="width:34px;height:34px;border-radius:10px;background:#0B1220;border:3px solid #fff;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(15,23,42,.4)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${ICONS.building}"/></svg></div>`, iconSize: [34, 34], iconAnchor: [17, 17] });
 
-const hubIcon = L.divIcon({
-  className: '',
-  html: `<div style="width:34px;height:34px;border-radius:10px;background:#0B1220;border:3px solid #fff;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(15,23,42,.4)">
-    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${ICONS.building}"/></svg></div>`,
-  iconSize: [34, 34],
-  iconAnchor: [17, 17],
-});
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-
-const isHomeTerminal = (name) =>
-  typeof name === 'string' && name.trim().toLowerCase() === HOME_TERMINAL_NAME.toLowerCase();
-const shortPlace = (name) =>
-  (isHomeTerminal(name) ? HOME_TERMINAL_SHORT : (name ?? 'Unknown').replace(/\s*Terminal$/i, ''));
+const isHomeTerminal = (name) => typeof name === 'string' && name.trim().toLowerCase() === HOME_TERMINAL_NAME.toLowerCase();
+const shortPlace = (name) => (isHomeTerminal(name) ? HOME_TERMINAL_SHORT : (name ?? 'Unknown').replace(/\s*Terminal$/i, ''));
 const isDesktopViewport = () => typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches;
-const getDirection = (trip) => (trip?.direction === 'RETURN' ? 'RETURN' : 'OUTBOUND');
-
+const getDirection = (trip) => trip?.direction === 'RETURN' ? 'RETURN' : 'OUTBOUND';
 const mpsToKph = (mps) => Math.round((mps ?? 0) * 3.6);
-function formatSpeed(mps) {
-  if (typeof mps !== 'number') return '—';
-  const kph = mpsToKph(mps);
-  return kph > 1 ? `${kph} km/h` : 'Stopped';
-}
-const fmtTime = (iso) => {
-  try { return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); } catch { return '—'; }
-};
-function relativeTime(ts) {
-  if (!ts) return null;
-  const s = Math.floor((Date.now() - ts) / 1000);
-  if (s < 10) return 'just now';
-  if (s < 60) return `${s}s ago`;
-  const m = Math.floor(s / 60);
-  return m < 60 ? `${m}m ago` : 'over an hour ago';
-}
-
+function formatSpeed(mps) { if (typeof mps !== 'number') return '—'; const kph = mpsToKph(mps); return kph > 1 ? `${kph} km/h` : 'Stopped'; }
+const fmtTime = (iso) => { try { return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); } catch { return '—'; } };
+function relativeTime(ts) { if (!ts) return null; const s = Math.floor((Date.now() - ts) / 1000); if (s < 10) return 'just now'; if (s < 60) return `${s}s ago`; const m = Math.floor(s / 60); return m < 60 ? `${m}m ago` : 'over an hour ago'; }
 const originPlace = (trip) => trip.route?.origin ?? trip.route?.name?.split('→')[0]?.trim() ?? 'origin';
-const legDestination = (trip) => (getDirection(trip) === 'RETURN' ? shortPlace(originPlace(trip)) : HOME_TERMINAL_SHORT);
-const tripRouteLabel = (trip) => {
-  const o = shortPlace(originPlace(trip));
-  return getDirection(trip) === 'RETURN' ? `${HOME_TERMINAL_SHORT} → ${o}` : `${o} → ${HOME_TERMINAL_SHORT}`;
-};
-
-// An outbound van that has left its municipality is on its way in: it needs the
-// terminal check-in scan. (ARRIVING is legacy and treated the same way.)
-const isIncoming = (trip) =>
-  getDirection(trip) === 'OUTBOUND' && (trip.status === 'DEPARTED' || trip.status === 'ARRIVING');
-// A return-leg van that tapped "Ready to depart" needs the exit scan.
+const legDestination = (trip) => getDirection(trip) === 'RETURN' ? shortPlace(originPlace(trip)) : HOME_TERMINAL_SHORT;
+const tripRouteLabel = (trip) => { const o = shortPlace(originPlace(trip)); return getDirection(trip) === 'RETURN' ? `${HOME_TERMINAL_SHORT} → ${o}` : `${o} → ${HOME_TERMINAL_SHORT}`; };
+const isIncoming = (trip) => getDirection(trip) === 'OUTBOUND' && (trip.status === 'DEPARTED' || trip.status === 'ARRIVING');
 const isReadyToExit = (trip) => getDirection(trip) === 'RETURN' && trip.status === 'DEPARTING';
 const isAwaitingScan = (trip) => isIncoming(trip) || isReadyToExit(trip);
-// Scanned in at the terminal but not yet put into a cooperative's queue.
-const isPendingQueue = (trip) =>
-  getDirection(trip) === 'RETURN' && trip.status === 'QUEUED' && !trip.queueCooperativeId;
-// Waiting in a cooperative's line (can still be moved to another queue).
-const isInQueue = (trip) =>
-  getDirection(trip) === 'RETURN' && trip.status === 'QUEUED' && Boolean(trip.queueCooperativeId);
-
-const cooperativeName = (trip) =>
-  isPendingQueue(trip) ? 'No queue yet' : (trip.queueCooperative?.name ?? trip.van?.cooperative?.name ?? 'Unassigned');
-
-const metaFor = (trip) => (isPendingQueue(trip) ? PENDING_META : statusMeta(trip.status));
-
-// Builds the target the assign sheet works on, from a live trip.
-const assignTargetFromTrip = (trip) => ({
-  tripId: trip.id,
-  plate: trip.van?.plateNumber ?? 'Van',
-  driverName: trip.driver?.name ?? null,
-  homeCooperativeId: trip.van?.cooperativeId ?? null,
-  currentCooperativeId: trip.queueCooperativeId ?? null,
-});
-
-// Builds the target from a /trips/terminal entry.
-const assignTargetFromEntry = (entry) => ({
-  tripId: entry.trip?.id,
-  plate: entry.plateNumber ?? 'Van',
-  driverName: entry.driver?.name ?? null,
-  homeCooperativeId: entry.homeCooperativeId ?? null,
-  currentCooperativeId: null,
-});
 
 function seatsOf(trip) {
-  const total = trip.seatInfo?.totalSeats ?? trip.totalSeats ?? trip.van?.capacity ?? null;
-  const available = trip.seatInfo?.availableSeats ?? trip.availableSeats ?? total;
+  const total = trip?.seatInfo?.totalSeats ?? trip?.totalSeats ?? trip?.van?.capacity ?? null;
+  const available = trip?.seatInfo?.availableSeats ?? trip?.availableSeats ?? total;
   return { available, total };
 }
-
 function getContacts(driver) {
   if (!driver) return [];
   if (Array.isArray(driver.contactNumbers) && driver.contactNumbers.length) return driver.contactNumbers.filter(Boolean);
   return typeof driver.contactNumber === 'string' && driver.contactNumber ? [driver.contactNumber] : [];
 }
-
-// Normalises a fix from the socket (`van_moved`, `initial_locations`) or HTTP (`liveLocation`).
 function normaliseFix(raw) {
   if (!raw || typeof raw.lat !== 'number' || typeof raw.lng !== 'number') return null;
-  const stamp = typeof raw.timestamp === 'number' ? raw.timestamp : typeof raw.lastSeen === 'number' ? raw.lastSeen : Date.now();
-  return {
-    lat: raw.lat,
-    lng: raw.lng,
-    speed: typeof raw.smoothedSpeed === 'number' ? raw.smoothedSpeed : typeof raw.speed === 'number' ? raw.speed : null,
-    heading: typeof raw.heading === 'number' ? raw.heading : null,
-    accuracy: typeof raw.accuracy === 'number' ? raw.accuracy : null,
-    positionTrusted: raw.positionTrusted !== false,
-    lastSeen: Math.min(stamp, Date.now()),
-  };
+  const rawStamp = typeof raw.timestamp === 'number' ? raw.timestamp : typeof raw.lastSeen === 'number' ? raw.lastSeen : Date.now();
+  const stamp = rawStamp < 10_000_000_000 ? rawStamp * 1000 : rawStamp;
+  return { lat: raw.lat, lng: raw.lng, speed: typeof raw.smoothedSpeed === 'number' ? raw.smoothedSpeed : typeof raw.speed === 'number' ? raw.speed : null, heading: typeof raw.heading === 'number' ? raw.heading : null, accuracy: typeof raw.accuracy === 'number' ? raw.accuracy : null, positionTrusted: raw.positionTrusted !== false, lastSeen: Math.min(stamp, Date.now()) };
 }
-
-// Where a van sits with no usable live fix: at its origin municipality while
-// boarding outbound, or at the terminal for the return leg.
 function fallbackPositionForTrip(trip) {
   if (getDirection(trip) === 'RETURN') return VIRAC_HUB;
   const name = originPlace(trip);
   return getCoordinatesForDestination(name) ?? (isHomeTerminal(name) ? VIRAC_HUB : null);
 }
-
 function resolvePosition(trip, fix) {
   const live = Boolean(fix) && Date.now() - fix.lastSeen <= GPS_STALE_MS && fix.positionTrusted;
   if (live) return { position: [fix.lat, fix.lng], isLive: true };
   if (trip.status === 'BOARDING' || trip.status === 'QUEUED' || isReadyToExit(trip)) {
-    const fb = fallbackPositionForTrip(trip);
-    if (fb) return { position: fb, isLive: false };
+    const fallback = fallbackPositionForTrip(trip);
+    if (fallback) return { position: fallback, isLive: false };
   }
   return { position: null, isLive: false };
 }
-
-function locationHint(trip, pos, fix) {
-  if (pos.isLive) return formatSpeed(fix?.speed);
+function locationHint(trip, pos) {
+  if (pos.isLive) return 'Live location';
   if (trip.status === 'BOARDING') return getDirection(trip) === 'RETURN' ? 'Boarding at the terminal' : `Boarding at ${shortPlace(originPlace(trip))}`;
-  if (isPendingQueue(trip)) return 'At the terminal, waiting for a queue';
-  if (trip.status === 'QUEUED') return 'Waiting in line at the terminal';
+  if (trip.status === 'QUEUED') return 'Waiting in the cooperative line';
   if (isReadyToExit(trip)) return 'At the terminal, waiting for exit scan';
   return 'Waiting for GPS…';
 }
-
 const apiErrorMessage = (err, fallback) => err?.response?.data?.error ?? fallback;
 
 function useTheme() {
   const [theme, setTheme] = useState(() => {
-    try {
-      const saved = localStorage.getItem(THEME_KEY);
-      if (saved === 'light' || saved === 'dark') return saved;
-    } catch { /* ignore */ }
+    try { const saved = localStorage.getItem(THEME_KEY); if (saved === 'light' || saved === 'dark') return saved; } catch { /* storage unavailable */ }
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
-  useEffect(() => {
-    try { localStorage.setItem(THEME_KEY, theme); } catch { /* ignore */ }
-  }, [theme]);
-  const toggle = useCallback(() => setTheme((t) => (t === 'dark' ? 'light' : 'dark')), []);
+  useEffect(() => { try { localStorage.setItem(THEME_KEY, theme); } catch { /* storage unavailable */ } }, [theme]);
+  const toggle = useCallback(() => setTheme((current) => current === 'dark' ? 'light' : 'dark'), []);
   return [theme, toggle];
 }
 
-// ─── Primitives (same as the admin page) ──────────────────────────────────────
-
 const BTN_BASE = 'ui-btn inline-flex items-center justify-center gap-2 rounded-xl text-sm font-bold';
 const BTN_SIZES = { md: 'h-11 px-4 sm:h-10', sm: 'h-10 px-3 text-xs sm:h-9', lg: 'h-12 px-5 text-base', icon: 'h-11 w-11 sm:h-10 sm:w-10' };
-const BTN_VARIANTS = { default: 'b-default', primary: 'b-primary', danger: 'b-danger', ghost: 'b-ghost' };
-
-function Btn({ variant = 'default', size = 'md', className = '', type = 'button', children, ...rest }) {
-  return <button type={type} className={`${BTN_BASE} ${BTN_SIZES[size]} ${BTN_VARIANTS[variant]} ${className}`} {...rest}>{children}</button>;
-}
-
-function Card({ className = '', children, ...rest }) {
-  return <section className={`ui-card rounded-2xl ${className}`} {...rest}>{children}</section>;
-}
-
-function Chip({ tone = 'muted', children }) {
-  return <span className={`chip-${tone} inline-flex items-center whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-bold`}>{children}</span>;
-}
-
-function Spinner({ className = 'h-4 w-4' }) {
-  return <span className={`inline-block animate-spin rounded-full border-2 border-current border-t-transparent ${className}`} role="status" aria-label="Loading" />;
-}
-
-function Avatar({ children, tone = 'primary' }) {
-  return <span className={`chip-${tone} flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-extrabold`}>{children}</span>;
-}
-
-function Notice({ tone = 'bad', children }) {
-  return (
-    <div role={tone === 'bad' ? 'alert' : undefined} className={`chip-${tone} flex items-start gap-2 rounded-xl px-3 py-2.5 text-sm font-semibold`}>
-      <Icon name="alert" className="mt-0.5 h-4 w-4 shrink-0" />
-      <div className="min-w-0 flex-1 break-words">{children}</div>
-    </div>
-  );
-}
-
-function EmptyState({ icon = 'van', title, children }) {
-  return (
-    <div className="flex flex-col items-center px-6 py-10 text-center">
-      <span className="chip-muted mb-3 flex h-14 w-14 items-center justify-center rounded-full"><Icon name={icon} className="h-6 w-6" /></span>
-      <p className="font-bold">{title}</p>
-      {children && <p className="c-muted mt-1 max-w-xs text-sm font-medium">{children}</p>}
-    </div>
-  );
-}
-
-function DetailRow({ label, children }) {
-  return (
-    <div className="ui-line flex items-start justify-between gap-4 border-b py-3 last:border-b-0">
-      <dt className="c-muted shrink-0 text-sm font-medium">{label}</dt>
-      <dd className="min-w-0 break-words text-right text-sm font-bold">{children}</dd>
-    </div>
-  );
-}
-
-function SectionHeader({ title, count, hint }) {
-  return (
-    <div className="mb-2 mt-1">
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="text-lg font-extrabold tracking-tight">{title}</h2>
-        {count !== undefined && <Chip>{count}</Chip>}
-      </div>
-      {hint && <p className="c-muted text-xs font-medium">{hint}</p>}
-    </div>
-  );
-}
-
-function ListRow({ leading, title, subtitle, trailing, onClick, ariaLabel }) {
-  return (
-    <li>
-      <button type="button" onClick={onClick} aria-label={ariaLabel}
-        className="ui-row flex min-h-[68px] w-full items-center gap-3 px-4 py-3 text-left">
-        {leading}
-        <span className="min-w-0 flex-1">
-          <span className="block truncate font-bold">{title}</span>
-          {subtitle && <span className="c-muted block truncate text-sm font-medium">{subtitle}</span>}
-        </span>
-        {trailing}
-        <Icon name="chevron" className="c-muted h-4 w-4 shrink-0" />
-      </button>
-    </li>
-  );
-}
-
-function StatusChip({ status, pending = false }) {
-  const m = pending ? PENDING_META : statusMeta(status);
-  return <Chip tone={m.tone}>{m.label}</Chip>;
-}
-
-// "10/14": bold, tabular, readable in a glance. Turns red when the van is full.
-function Seats({ trip, big = false }) {
-  const { available, total } = seatsOf(trip);
-  if (available == null || total == null) return null;
-  return (
-    <span className={`num leading-none ${big ? 'text-4xl' : 'text-lg'} ${available === 0 ? 'c-bad' : ''}`}>
-      {available}<span className="c-muted font-bold">/{total}</span>
-    </span>
-  );
-}
-
-function ContactLinks({ driver }) {
-  const numbers = getContacts(driver);
-  if (!numbers.length) return <span className="c-muted">None on file</span>;
-  return (
-    <span className="flex flex-wrap justify-end gap-1.5">
-      {numbers.map((n) => (
-        <a key={n} href={`tel:${n.replace(/\s/g, '')}`} className="chip-info inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-bold tabular-nums">
-          <Icon name="phone" className="h-3 w-3" /> {n}
-        </a>
-      ))}
-    </span>
-  );
-}
-
-// ─── Bottom sheet (same behaviour as the admin page; `dock` pins it to the right on desktop) ───
+const BTN_VARIANTS = { default: 'b-default', primary: 'b-primary', ghost: 'b-ghost' };
+function Btn({ variant = 'default', size = 'md', className = '', type = 'button', children, ...rest }) { return <button type={type} className={`${BTN_BASE} ${BTN_SIZES[size]} ${BTN_VARIANTS[variant]} ${className}`} {...rest}>{children}</button>; }
+function Card({ className = '', children, ...rest }) { return <section className={`ui-card rounded-2xl ${className}`} {...rest}>{children}</section>; }
+function Chip({ tone = 'muted', children }) { return <span className={`chip-${tone} inline-flex items-center whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-bold`}>{children}</span>; }
+function Spinner({ className = 'h-4 w-4' }) { return <span className={`inline-block animate-spin rounded-full border-2 border-current border-t-transparent ${className}`} role="status" aria-label="Loading" />; }
+function Avatar({ children, tone = 'primary' }) { return <span className={`chip-${tone} flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-sm font-extrabold`}>{children}</span>; }
+function Notice({ tone = 'bad', children }) { return <div role={tone === 'bad' ? 'alert' : undefined} className={`chip-${tone} flex items-start gap-2 rounded-xl px-3 py-2.5 text-sm font-semibold`}><Icon name="alert" className="mt-0.5 h-4 w-4 shrink-0" /><div className="min-w-0 flex-1 break-words">{children}</div></div>; }
+function EmptyState({ icon = 'van', title, children }) { return <div className="flex flex-col items-center px-6 py-10 text-center"><span className="chip-muted mb-3 flex h-14 w-14 items-center justify-center rounded-full"><Icon name={icon} className="h-6 w-6" /></span><p className="font-bold">{title}</p>{children && <p className="c-muted mt-1 max-w-xs text-sm font-medium">{children}</p>}</div>; }
+function DetailRow({ label, children }) { return <div className="ui-line flex items-start justify-between gap-4 border-b py-3 last:border-b-0"><dt className="c-muted shrink-0 text-sm font-medium">{label}</dt><dd className="min-w-0 break-words text-right text-sm font-bold">{children}</dd></div>; }
+function SectionHeader({ title, count, hint }) { return <div className="mb-2 mt-1"><div className="flex items-center justify-between gap-2"><h2 className="text-lg font-extrabold tracking-tight">{title}</h2>{count !== undefined && <Chip>{count}</Chip>}</div>{hint && <p className="c-muted text-xs font-medium">{hint}</p>}</div>; }
+function ListRow({ leading, title, subtitle, trailing, onClick, ariaLabel }) { return <li><button type="button" onClick={onClick} aria-label={ariaLabel} className="ui-row flex min-h-[68px] w-full items-center gap-3 px-4 py-3 text-left">{leading}<span className="min-w-0 flex-1"><span className="block truncate font-bold">{title}</span>{subtitle && <span className="c-muted block truncate text-sm font-medium">{subtitle}</span>}</span>{trailing}<Icon name="chevron" className="c-muted h-4 w-4 shrink-0" /></button></li>; }
+function StatusChip({ status }) { const meta = statusMeta(status); return <Chip tone={meta.tone}>{meta.label}</Chip>; }
+function Seats({ trip, big = false }) { const { available, total } = seatsOf(trip); if (available == null || total == null) return null; return <span className={`num leading-none ${big ? 'text-4xl' : 'text-lg'} ${available === 0 ? 'c-bad' : ''}`}>{available}<span className="c-muted font-bold">/{total}</span></span>; }
+function ContactLinks({ driver }) { const numbers = getContacts(driver); if (!numbers.length) return <span className="c-muted">None on file</span>; return <span className="flex flex-wrap justify-end gap-1.5">{numbers.map((number) => <a key={number} href={`tel:${number.replace(/\s/g, '')}`} className="chip-info inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-bold tabular-nums"><Icon name="phone" className="h-3 w-3" />{number}</a>)}</span>; }
 
 function Sheet({ open, onClose, title, subtitle, footer, dock = false, children }) {
   const [dy, setDy] = useState(0);
   const [dragging, setDragging] = useState(false);
   const startY = useRef(0);
-
   useEffect(() => { if (open) setDy(0); }, [open]);
-
   useEffect(() => {
     if (!open) return undefined;
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    const onKey = (event) => { if (event.key === 'Escape') onClose(); };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [open, onClose]);
-
   if (!open) return null;
-
-  const onPointerDown = (e) => {
-    startY.current = e.clientY;
-    setDragging(true);
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-  };
-  const onPointerMove = (e) => { if (dragging) setDy(Math.max(0, e.clientY - startY.current)); };
-  const onPointerUp = () => {
-    if (!dragging) return;
-    setDragging(false);
-    if (dy > 110) onClose(); else setDy(0);
-  };
-
-  return (
-    <div role="dialog" aria-modal={!dock} aria-label={title}
-      className={`sheet-scrim fixed inset-0 z-50 flex items-end justify-center md:items-center md:p-4 ${dock ? 'sheet-dock-wrap' : ''}`}
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="sheet-panel flex w-full min-w-0 flex-col rounded-t-2xl md:max-w-md md:rounded-2xl"
-        style={{ transform: dy ? `translateY(${dy}px)` : undefined, transition: dragging ? 'none' : 'transform .2s ease-out' }}>
-        <div className="sheet-handle flex justify-center py-3 md:hidden" onPointerDown={onPointerDown} onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp} onPointerCancel={onPointerUp}>
-          <span className="sheet-bar h-1.5 w-10 rounded-full" />
-        </div>
-        <div className="flex items-start justify-between gap-3 px-4 pb-3 md:p-5 md:pb-3">
-          <div className="min-w-0">
-            <h2 className="truncate text-xl font-extrabold tracking-tight">{title}</h2>
-            {subtitle && <p className="c-muted truncate text-sm font-medium">{subtitle}</p>}
-          </div>
-          <Btn variant="ghost" size="icon" onClick={onClose} aria-label="Close" className="-mr-2 shrink-0"><Icon name="x" /></Btn>
-        </div>
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 md:px-5">{children}</div>
-        {footer && <div className="ui-line sheet-safe border-t px-4 pt-3 md:px-5">{footer}</div>}
-      </div>
+  const onPointerDown = (event) => { startY.current = event.clientY; setDragging(true); event.currentTarget.setPointerCapture?.(event.pointerId); };
+  const onPointerMove = (event) => { if (dragging) setDy(Math.max(0, event.clientY - startY.current)); };
+  const onPointerUp = () => { if (!dragging) return; setDragging(false); if (dy > 110) onClose(); else setDy(0); };
+  return <div role="dialog" aria-modal={!dock} aria-label={title} className={`sheet-scrim fixed inset-0 z-50 flex items-end justify-center md:items-center md:p-4 ${dock ? 'sheet-dock-wrap' : ''}`} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="sheet-panel flex w-full min-w-0 flex-col rounded-t-2xl md:max-w-md md:rounded-2xl" style={{ transform: dy ? `translateY(${dy}px)` : undefined, transition: dragging ? 'none' : 'transform .2s ease-out' }}>
+      <div className="sheet-handle flex justify-center py-3 md:hidden" onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={onPointerUp} onPointerCancel={onPointerUp}><span className="sheet-bar h-1.5 w-10 rounded-full" /></div>
+      <div className="flex items-start justify-between gap-3 px-4 pb-3 md:p-5 md:pb-3"><div className="min-w-0"><h2 className="truncate text-xl font-extrabold tracking-tight">{title}</h2>{subtitle && <p className="c-muted truncate text-sm font-medium">{subtitle}</p>}</div><Btn variant="ghost" size="icon" onClick={onClose} aria-label="Close" className="-mr-2 shrink-0"><Icon name="x" /></Btn></div>
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 md:px-5">{children}</div>
+      {footer && <div className="ui-line sheet-safe border-t px-4 pt-3 md:px-5">{footer}</div>}
     </div>
-  );
+  </div>;
 }
 
-// ─── Trip sheet ───────────────────────────────────────────────────────────────
-
-function TripSheet({ trip, fix, eta, siblings, onClose, onShowOnMap, onOpenOther, onScan, onAssign }) {
+function TripSheet({ trip, fix, eta, siblings, onClose, onShowOnMap, onOpenOther, onScan }) {
   const pos = trip ? resolvePosition(trip, fix) : { position: null, isLive: false };
   const needsScan = Boolean(trip) && isAwaitingScan(trip);
-  const pending = Boolean(trip) && isPendingQueue(trip);
-  const movable = Boolean(trip) && isInQueue(trip);
-  const hasPrimary = needsScan || pending || movable;
-
-  return (
-    <Sheet open={Boolean(trip)} onClose={onClose} dock
-      title={trip?.van?.plateNumber ?? ''} subtitle={trip ? (trip.driver?.name ?? 'No driver assigned') : ''}
-      footer={trip && (
-        <div className={`grid gap-3 ${hasPrimary ? 'grid-cols-2' : 'grid-cols-1'}`}>
-          {needsScan && (
-            <Btn variant="primary" size="lg" onClick={onScan}>
-              <Icon name="scan" /> {isReadyToExit(trip) ? 'Scan to release' : 'Scan to check in'}
-            </Btn>
-          )}
-          {pending && (
-            <Btn variant="primary" size="lg" onClick={() => onAssign(assignTargetFromTrip(trip))}>
-              <Icon name="building" /> Assign to queue
-            </Btn>
-          )}
-          {movable && (
-            <Btn variant="default" size="lg" onClick={() => onAssign(assignTargetFromTrip(trip))}>
-              <Icon name="swap" /> Change queue
-            </Btn>
-          )}
-          <Btn variant={hasPrimary && !movable ? 'default' : 'primary'} size="lg" onClick={() => onShowOnMap(trip)} disabled={!pos.position}>
-            <Icon name="locate" /> Show on map
-          </Btn>
-        </div>
-      )}>
-      {trip && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusChip status={trip.status} pending={pending} />
-            <Chip tone={getDirection(trip) === 'RETURN' ? 'violet' : 'info'}>{getDirection(trip) === 'RETURN' ? 'Return leg' : 'Outbound'}</Chip>
-            <Chip>{cooperativeName(trip)}</Chip>
-          </div>
-
-          {isIncoming(trip) && <Notice tone="info">On its way to the terminal. Scan its QR code when it arrives to check it in.</Notice>}
-          {pending && <Notice tone="warn">Checked in at the terminal. Choose which cooperative's queue it joins.</Notice>}
-          {isReadyToExit(trip) && <Notice tone="warn">Ready to leave the terminal. Scan its QR code to release it.</Notice>}
-
-          <div className="grid grid-cols-2 gap-3">
-            <div className="ui-soft rounded-2xl p-4">
-              <Seats trip={trip} big />
-              <p className="c-muted mt-1 text-sm font-semibold">seats free</p>
-            </div>
-            <div className="ui-soft rounded-2xl p-4">
-              <p className="num text-3xl leading-none">{pos.isLive ? formatSpeed(fix?.speed) : '—'}</p>
-              <p className="c-muted mt-1 text-sm font-semibold">speed</p>
-            </div>
-          </div>
-
-          {eta && ['DEPARTING', 'DEPARTED', 'ARRIVING', 'DELAYED'].includes(trip.status) && (
-            <div className="chip-primary flex items-end justify-between rounded-2xl px-4 py-3">
-              <div>
-                <p className="text-xs font-bold">Estimated arrival at {legDestination(trip)}</p>
-                <p className="num mt-0.5 text-3xl leading-none">{fmtTime(eta.eta)}</p>
-              </div>
-              {eta.delayMinutes > 0 && <Chip tone="warn">+{eta.delayMinutes} min</Chip>}
-            </div>
-          )}
-
-          <dl>
-            <DetailRow label="Route">{tripRouteLabel(trip)}</DetailRow>
-            <DetailRow label="Heading to">{legDestination(trip)}</DetailRow>
-            {getDirection(trip) === 'RETURN' && <DetailRow label="Queue">{cooperativeName(trip)}</DetailRow>}
-            <DetailRow label="GPS">
-              {pos.isLive
-                ? <span className="c-ok">Live · {relativeTime(fix?.lastSeen)}</span>
-                : <span className="c-muted">{locationHint(trip, pos, fix)}</span>}
-            </DetailRow>
-            {pos.isLive && fix?.accuracy != null && <DetailRow label="Accuracy"><span className="num">±{Math.round(fix.accuracy)} m</span></DetailRow>}
-            <DetailRow label="Driver contact"><ContactLinks driver={trip.driver} /></DetailRow>
-          </dl>
-
-          {siblings.length > 0 && (
-            <div>
-              <p className="c-muted mb-2 text-sm font-semibold">Other trips on this van</p>
-              <ul className="ui-soft ui-divide overflow-hidden rounded-2xl">
-                {siblings.map((s) => (
-                  <li key={s.id}>
-                    <button type="button" onClick={() => onOpenOther(s.id)} className="ui-row flex min-h-[52px] w-full items-center justify-between gap-3 px-4 py-2 text-left">
-                      <span className="truncate text-sm font-bold">{tripRouteLabel(s)}</span>
-                      <StatusChip status={s.status} pending={isPendingQueue(s)} />
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
-      )}
-    </Sheet>
-  );
+  return <Sheet open={Boolean(trip)} onClose={onClose} dock title={trip?.van?.plateNumber ?? ''} subtitle={trip?.driver?.name ?? 'No driver assigned'} footer={trip && <div className={`grid gap-3 ${needsScan ? 'grid-cols-2' : 'grid-cols-1'}`}>
+    {needsScan && <Btn variant="primary" size="lg" onClick={onScan}><Icon name="scan" />{isReadyToExit(trip) ? 'Scan to release' : 'Scan to check in'}</Btn>}
+    <Btn variant={needsScan ? 'default' : 'primary'} size="lg" onClick={() => onShowOnMap(trip)} disabled={!pos.position}><Icon name="locate" />Show on map</Btn>
+  </div>}>
+    {trip && <div className="space-y-4">
+      <div className="flex flex-wrap items-center gap-2"><StatusChip status={trip.status} /><Chip tone={getDirection(trip) === 'RETURN' ? 'violet' : 'info'}>{getDirection(trip) === 'RETURN' ? 'Return leg' : 'Outbound'}</Chip>{trip.queueCooperative?.name && <Chip>{trip.queueCooperative.name}</Chip>}</div>
+      {isIncoming(trip) && <Notice tone="info">On its way to the terminal. Scan its QR code when it arrives to check it in and automatically place it in its approved cooperative queue.</Notice>}
+      {isReadyToExit(trip) && <Notice tone="warn">Ready to leave the terminal. Scan its QR code to record departure and release the boarding slot.</Notice>}
+      {getDirection(trip) === 'RETURN' && trip.status === 'BOARDING' && <Notice tone="ok">This van has the cooperative's boarding slot.</Notice>}
+      {getDirection(trip) === 'RETURN' && trip.status === 'QUEUED' && <Notice tone="violet">Waiting in its cooperative's FIFO queue.</Notice>}
+      <div className="grid grid-cols-2 gap-3"><div className="ui-soft rounded-2xl p-4"><Seats trip={trip} big /><p className="c-muted mt-1 text-sm font-semibold">seats free</p></div><div className="ui-soft rounded-2xl p-4"><p className="num text-3xl leading-none">{pos.isLive ? formatSpeed(fix?.speed) : '—'}</p><p className="c-muted mt-1 text-sm font-semibold">speed</p></div></div>
+      {eta && ['DEPARTING', 'DEPARTED', 'ARRIVING', 'DELAYED'].includes(trip.status) && <div className="chip-primary flex items-end justify-between rounded-2xl px-4 py-3"><div><p className="text-xs font-bold">Estimated arrival at {legDestination(trip)}</p><p className="num mt-0.5 text-3xl leading-none">{fmtTime(eta.eta)}</p></div>{eta.delayMinutes > 0 && <Chip tone="warn">+{eta.delayMinutes} min</Chip>}</div>}
+      <dl><DetailRow label="Route">{tripRouteLabel(trip)}</DetailRow><DetailRow label="Heading to">{legDestination(trip)}</DetailRow>{getDirection(trip) === 'RETURN' && <DetailRow label="Cooperative">{trip.queueCooperative?.name ?? trip.van?.cooperative?.name ?? 'Not available'}</DetailRow>}<DetailRow label="GPS">{pos.isLive ? <span className="c-ok">Live · {relativeTime(fix?.lastSeen)}</span> : <span className="c-muted">{locationHint(trip, pos)}</span>}</DetailRow>{pos.isLive && fix?.accuracy != null && <DetailRow label="Accuracy"><span className="num">±{Math.round(fix.accuracy)} m</span></DetailRow>}<DetailRow label="Driver contact"><ContactLinks driver={trip.driver} /></DetailRow></dl>
+      {siblings.length > 0 && <div><p className="c-muted mb-2 text-sm font-semibold">Other trips on this van</p><ul className="ui-soft ui-divide overflow-hidden rounded-2xl">{siblings.map((sibling) => <li key={sibling.id}><button type="button" onClick={() => onOpenOther(sibling.id)} className="ui-row flex min-h-[52px] w-full items-center justify-between gap-3 px-4 py-2 text-left"><span className="truncate text-sm font-bold">{tripRouteLabel(sibling)}</span><StatusChip status={sibling.status} /></button></li>)}</ul></div>}
+    </div>}
+  </Sheet>;
 }
-
-// ─── Assign-to-queue sheet ────────────────────────────────────────────────────
-// The dispatcher picks which cooperative's queue a scanned-in van joins. Each
-// option says what will happen: board right away if that queue's slot is free,
-// otherwise the position the van would take in line.
-
-function AssignSheet({ target, cooperatives, lanes, busyId, error, onClose, onPick, onCreate, creating, createError }) {
-  const [adding, setAdding] = useState(false);
-  const [name, setName] = useState('');
-
-  useEffect(() => { if (!target) { setAdding(false); setName(''); } }, [target]);
-
-  const options = useMemo(() => cooperatives.map((c) => {
-    const lane = lanes.find((l) => l.cooperativeId === c.id);
-    const boarding = lane?.boarding?.length ?? 0;
-    const waiting = lane?.queued?.length ?? 0;
-    return { ...c, boarding, waiting };
-  }), [cooperatives, lanes]);
-
-  const busy = Boolean(busyId);
-  const moving = Boolean(target?.currentCooperativeId);
-
-  const submitNew = async (e) => {
-    e.preventDefault();
-    const trimmed = name.trim();
-    if (!trimmed || creating) return;
-    const ok = await onCreate(trimmed);
-    if (ok) { setName(''); setAdding(false); }
-  };
-
-  return (
-    <Sheet open={Boolean(target)} onClose={() => { if (!busy) onClose(); }}
-      title={moving ? 'Change queue' : 'Assign to queue'}
-      subtitle={target ? `${target.plate}${target.driverName ? ` · ${target.driverName}` : ''}` : ''}>
-      {target && (
-        <div className="space-y-3">
-          {error && <Notice>{error}</Notice>}
-
-          {options.length === 0 ? (
-            <EmptyState icon="building" title="No queues yet">Add a cooperative queue below to start assigning vans.</EmptyState>
-          ) : (
-            <ul className="ui-soft ui-divide overflow-hidden rounded-2xl">
-              {options.map((o) => {
-                const isCurrent = o.id === target.currentCooperativeId;
-                const isHome = o.id === target.homeCooperativeId;
-                const free = o.boarding === 0;
-                const detail = free
-                  ? 'Boarding slot free · boards now'
-                  : `${o.boarding} boarding · ${o.waiting} waiting · would be #${o.waiting + 1}`;
-                return (
-                  <li key={o.id}>
-                    <button type="button" disabled={busy || isCurrent} onClick={() => onPick(o.id)}
-                      className="ui-row flex min-h-[64px] w-full items-center gap-3 px-4 py-3 text-left">
-                      <span className={`${free ? 'chip-ok' : 'chip-violet'} flex h-10 w-10 shrink-0 items-center justify-center rounded-full`}>
-                        {busyId === o.id ? <Spinner /> : <Icon name={free ? 'van' : 'building'} className="h-5 w-5" />}
-                      </span>
-                      <span className="min-w-0 flex-1">
-                        <span className="flex items-center gap-2">
-                          <span className="truncate font-bold">{o.name}</span>
-                          {isHome && <Chip tone="primary">Usual</Chip>}
-                          {isCurrent && <Chip tone="violet">Current</Chip>}
-                        </span>
-                        <span className="c-muted block truncate text-sm font-medium">{isCurrent ? 'Already waiting in this queue' : detail}</span>
-                      </span>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-
-          {adding ? (
-            <form onSubmit={submitNew} className="space-y-2">
-              <input value={name} onChange={(e) => setName(e.target.value)} maxLength={60} autoFocus
-                placeholder="Cooperative / queue name" aria-label="New queue name"
-                className="ui-input h-11 w-full rounded-xl px-3 text-sm font-semibold" />
-              {createError && <Notice>{createError}</Notice>}
-              <div className="grid grid-cols-2 gap-2">
-                <Btn variant="default" onClick={() => { setAdding(false); setName(''); }} disabled={creating}>Cancel</Btn>
-                <Btn type="submit" variant="primary" disabled={creating || name.trim().length < 2}>
-                  {creating ? <Spinner /> : <Icon name="check" className="h-4 w-4" />} Add queue
-                </Btn>
-              </div>
-            </form>
-          ) : (
-            <Btn variant="ghost" className="w-full" onClick={() => setAdding(true)} disabled={busy}>
-              <Icon name="plus" className="h-4 w-4" /> Add a new queue
-            </Btn>
-          )}
-        </div>
-      )}
-    </Sheet>
-  );
-}
-
-// ─── Map helper ───────────────────────────────────────────────────────────────
-// On phones the map is hidden while another tab is active. Leaflet measures its
-// container on mount, so it must re-measure when the tab is revealed.
 
 function MapInvalidator({ active }) {
   const map = useMap();
-  useEffect(() => {
-    if (!active) return undefined;
-    const t = setTimeout(() => map.invalidateSize(), 60);
-    return () => clearTimeout(t);
-  }, [active, map]);
+  useEffect(() => { if (!active) return undefined; const timer = setTimeout(() => map.invalidateSize(), 60); return () => clearTimeout(timer); }, [active, map]);
   return null;
 }
-
-// ─── Lists ────────────────────────────────────────────────────────────────────
-
-function MetricTile({ label, value, tone }) {
-  return (
-    <div className="ui-card min-w-0 rounded-2xl px-1.5 py-3 text-center">
-      <p className={`num text-2xl leading-none ${tone ? `c-${tone}` : ''}`}>{value}</p>
-      <p className="c-muted mt-1.5 truncate text-[11px] font-bold">{label}</p>
-    </div>
-  );
-}
-
-const ordinal = (n) => `${n}${n === 2 ? 'nd' : n === 3 ? 'rd' : 'th'}`;
-
-function LaneEntry({ entry, kind, onOpen }) {
-  const t = entry.trip ?? {};
-  const seatsTrip = { availableSeats: t.availableSeats, totalSeats: t.totalSeats, van: { capacity: entry.capacity } };
-  const heading = kind === 'DEPARTING' ? 'Scan to release' : kind === 'BOARDING' ? 'Now boarding'
-    : entry.queuePosition === 1 ? 'Next in line' : `${ordinal(entry.queuePosition)} in line`;
+function MetricTile({ label, value, tone }) { return <div className="ui-card min-w-0 rounded-2xl px-1.5 py-3 text-center"><p className={`num text-2xl leading-none ${tone ? `c-${tone}` : ''}`}>{value}</p><p className="c-muted mt-1.5 truncate text-[11px] font-bold">{label}</p></div>; }
+const ordinal = (number) => { const mod100 = number % 100; if (mod100 >= 11 && mod100 <= 13) return `${number}th`; const mod10 = number % 10; return `${number}${mod10 === 1 ? 'st' : mod10 === 2 ? 'nd' : mod10 === 3 ? 'rd' : 'th'}`; };
+function LaneEntry({ entry, kind, index, onOpen }) {
+  const trip = entry.trip ?? {};
+  const position = Number.isInteger(entry.queuePosition) ? entry.queuePosition : index + 1;
   const tone = kind === 'DEPARTING' ? 'warn' : kind === 'BOARDING' ? 'ok' : 'violet';
-
-  return (
-    <ListRow onClick={() => t.id && onOpen(t.id)} ariaLabel={`Open ${entry.plateNumber}`}
-      leading={
-        <Avatar tone={tone}>
-          {kind === 'DEPARTING' ? <Icon name="scan" /> : kind === 'BOARDING' ? <Icon name="van" /> : <span className="num text-base">#{entry.queuePosition}</span>}
-        </Avatar>
-      }
-      title={entry.plateNumber}
-      subtitle={`${entry.driver?.name ?? 'No driver on file'}${t.origin ? ` · to ${shortPlace(t.origin)}` : ''}`}
-      trailing={
-        <span className="flex flex-col items-end gap-1.5">
-          {kind !== 'QUEUED' && <Seats trip={seatsTrip} />}
-          <Chip tone={tone}>{heading}</Chip>
-        </span>
-      } />
-  );
+  const heading = kind === 'DEPARTING' ? 'Scan to release' : kind === 'BOARDING' ? 'Now boarding' : position === 1 ? 'Next in line' : `${ordinal(position)} in line`;
+  const seatsTrip = { availableSeats: trip.availableSeats, totalSeats: trip.totalSeats, van: { capacity: entry.capacity } };
+  return <ListRow onClick={() => trip.id && onOpen(trip.id)} ariaLabel={`Open ${entry.plateNumber ?? 'van'}`} leading={<Avatar tone={tone}>{kind === 'DEPARTING' ? <Icon name="scan" /> : kind === 'BOARDING' ? <Icon name="van" /> : <span className="num text-base">#{position}</span>}</Avatar>} title={entry.plateNumber ?? trip.van?.plateNumber ?? 'Unknown plate'} subtitle={`${entry.driver?.name ?? trip.driver?.name ?? 'No driver on file'}${trip.origin ? ` · to ${shortPlace(trip.origin)}` : ''}`} trailing={<span className="flex flex-col items-end gap-1.5">{kind !== 'QUEUED' && <Seats trip={seatsTrip} />}<Chip tone={tone}>{heading}</Chip></span>} />;
 }
-
 function CooperativeLane({ group, onOpen }) {
-  const total = group.departing.length + group.boarding.length + group.queued.length;
-  return (
-    <Card className="overflow-hidden">
-      <div className="ui-line flex items-center justify-between gap-2 border-b px-4 py-3">
-        <span className="flex min-w-0 items-center gap-2 font-extrabold">
-          <Icon name="building" className="c-muted h-4 w-4 shrink-0" />
-          <span className="truncate">{group.cooperativeName}</span>
-        </span>
-        <span className="c-muted shrink-0 text-xs font-bold"><span className="num text-sm" style={{ color: 'var(--text)' }}>{total}</span> in line</span>
-      </div>
-      <ul className="ui-divide">
-        {group.departing.map((e) => <LaneEntry key={e.vanId} entry={e} kind="DEPARTING" onOpen={onOpen} />)}
-        {group.boarding.map((e) => <LaneEntry key={e.vanId} entry={e} kind="BOARDING" onOpen={onOpen} />)}
-        {group.queued.map((e) => <LaneEntry key={e.vanId} entry={e} kind="QUEUED" onOpen={onOpen} />)}
-      </ul>
-    </Card>
-  );
+  const departing = Array.isArray(group.departing) ? group.departing : [];
+  const boarding = Array.isArray(group.boarding) ? group.boarding : [];
+  const queued = Array.isArray(group.queued) ? group.queued : [];
+  const total = departing.length + boarding.length + queued.length;
+  return <Card className="overflow-hidden"><div className="ui-line flex items-center justify-between gap-2 border-b px-4 py-3"><span className="flex min-w-0 items-center gap-2 font-extrabold"><Icon name="building" className="c-muted h-4 w-4 shrink-0" /><span className="truncate">{group.cooperativeName ?? 'Cooperative'}</span></span><span className="c-muted shrink-0 text-xs font-bold"><span className="num text-sm" style={{ color: 'var(--text)' }}>{total}</span> in line</span></div><ul className="ui-divide">{departing.map((entry, index) => <LaneEntry key={entry.vanId ?? entry.trip?.id ?? `departing-${index}`} entry={entry} kind="DEPARTING" index={index} onOpen={onOpen} />)}{boarding.map((entry, index) => <LaneEntry key={entry.vanId ?? entry.trip?.id ?? `boarding-${index}`} entry={entry} kind="BOARDING" index={index} onOpen={onOpen} />)}{queued.map((entry, index) => <LaneEntry key={entry.vanId ?? entry.trip?.id ?? `queued-${index}`} entry={entry} kind="QUEUED" index={index} onOpen={onOpen} />)}</ul></Card>;
 }
-
-// A van that was scanned in and is waiting for the dispatcher to pick its queue.
-function PendingEntry({ entry, onAssign }) {
-  const t = entry.trip ?? {};
-  const seatsTrip = { availableSeats: t.availableSeats, totalSeats: t.totalSeats, van: { capacity: entry.capacity } };
-  return (
-    <ListRow onClick={() => t.id && onAssign(assignTargetFromEntry(entry))} ariaLabel={`Assign ${entry.plateNumber} to a queue`}
-      leading={<Avatar tone="warn"><Icon name="van" /></Avatar>}
-      title={entry.plateNumber}
-      subtitle={`${entry.driver?.name ?? 'No driver on file'}${t.origin ? ` · to ${shortPlace(t.origin)}` : ''}${entry.checkedInAt ? ` · in ${fmtTime(entry.checkedInAt)}` : ''}`}
-      trailing={
-        <span className="flex flex-col items-end gap-1.5">
-          <Seats trip={seatsTrip} />
-          <Chip tone="warn">Assign queue</Chip>
-        </span>
-      } />
-  );
-}
-
 function TripRow({ trip, fix, eta, onOpen }) {
   const pos = resolvePosition(trip, fix);
   const awaiting = isAwaitingScan(trip);
-  const pending = isPendingQueue(trip);
-  const meta = metaFor(trip);
-  return (
-    <ListRow onClick={() => onOpen(trip.id)} ariaLabel={`Open ${trip.van?.plateNumber ?? 'van'}`}
-      leading={<Avatar tone={meta.tone}><Icon name="van" /></Avatar>}
-      title={trip.van?.plateNumber ?? 'Unknown plate'}
-      subtitle={`${trip.driver?.name ?? 'No driver'} · ${tripRouteLabel(trip)}`}
-      trailing={
-        <span className="flex flex-col items-end gap-1.5">
-          <span className="flex items-baseline gap-2">
-            {eta && isIncoming(trip) && <span className="num text-sm">{fmtTime(eta.eta)}</span>}
-            <Seats trip={trip} />
-          </span>
-          {awaiting
-            ? <Chip tone="primary">Needs scan</Chip>
-            : pending
-              ? <Chip tone="warn">Needs queue</Chip>
-              : <Chip tone={meta.tone}>{pos.isLive ? formatSpeed(fix?.speed) : meta.label}</Chip>}
-        </span>
-      } />
-  );
+  const meta = statusMeta(trip.status);
+  return <ListRow onClick={() => onOpen(trip.id)} ariaLabel={`Open ${trip.van?.plateNumber ?? 'van'}`} leading={<Avatar tone={awaiting ? 'primary' : meta.tone}><Icon name="van" /></Avatar>} title={trip.van?.plateNumber ?? 'Unknown plate'} subtitle={`${trip.driver?.name ?? 'No driver'} · ${tripRouteLabel(trip)}`} trailing={<span className="flex flex-col items-end gap-1.5"><span className="flex items-baseline gap-2">{eta && isIncoming(trip) && <span className="num text-sm">{fmtTime(eta.eta)}</span>}<Seats trip={trip} /></span>{awaiting ? <Chip tone="primary">Needs scan</Chip> : <Chip tone={meta.tone}>{pos.isLive ? formatSpeed(fix?.speed) : meta.label}</Chip>}</span>} />;
 }
-
-// ─── Navigation ───────────────────────────────────────────────────────────────
-
 function BottomNav({ tab, onChange, counts }) {
-  return (
-    <nav className="ui-nav fixed inset-x-0 bottom-0 z-40 lg:hidden" aria-label="Dispatcher views">
-      <ul className="mx-auto grid max-w-lg grid-cols-3">
-        {TABS.map((t) => {
-          const on = tab === t.id;
-          const count = counts[t.id];
-          return (
-            <li key={t.id}>
-              <button type="button" onClick={() => onChange(t.id)} aria-current={on ? 'page' : undefined}
-                className={`relative flex min-h-[58px] w-full flex-col items-center justify-center gap-0.5 text-[11px] font-bold ${on ? 'c-primary' : 'c-muted'}`}>
-                {on && <span className="absolute top-0 h-[3px] w-10 rounded-b-full" style={{ background: 'var(--primary)' }} />}
-                <span className="relative">
-                  <Icon name={t.icon} className="h-6 w-6" />
-                  {count > 0 && (
-                    <span className="num absolute -right-3 -top-1.5 flex h-4 min-w-[1rem] items-center justify-center rounded-full px-1 text-[10px]"
-                      style={{ background: on ? 'var(--primary)' : 'var(--muted)', color: on ? 'var(--on-primary)' : 'var(--surface)' }}>{count}</span>
-                  )}
-                </span>
-                {t.label}
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-    </nav>
-  );
+  return <nav className="ui-nav fixed inset-x-0 bottom-0 z-40 lg:hidden" aria-label="Dispatcher views"><ul className="mx-auto grid max-w-lg grid-cols-3">{TABS.map((item) => { const active = tab === item.id; const count = counts[item.id]; return <li key={item.id}><button type="button" onClick={() => onChange(item.id)} aria-current={active ? 'page' : undefined} className={`relative flex min-h-[58px] w-full flex-col items-center justify-center gap-0.5 text-[11px] font-bold ${active ? 'c-primary' : 'c-muted'}`}>{active && <span className="absolute top-0 h-[3px] w-10 rounded-b-full" style={{ background: 'var(--primary)' }} />}<span className="relative"><Icon name={item.icon} className="h-6 w-6" />{count > 0 && <span className="num absolute -right-3 -top-1.5 flex h-4 min-w-[1rem] items-center justify-center rounded-full px-1 text-[10px]" style={{ background: active ? 'var(--primary)' : 'var(--muted)', color: active ? 'var(--on-primary)' : 'var(--surface)' }}>{count}</span>}</span>{item.label}</button></li>; })}</ul></nav>;
 }
-
-// ─── Page ─────────────────────────────────────────────────────────────────────
 
 export default function DispatcherDashboard() {
   const [theme, toggleTheme] = useTheme();
   const navigate = useNavigate();
-
-  const [activeTrips, setActiveTrips]     = useState([]);
+  const [activeTrips, setActiveTrips] = useState([]);
   const [liveLocations, setLiveLocations] = useState({});
-  const [liveEtas, setLiveEtas]           = useState({});
-  const [loading, setLoading]             = useState(true);
-  const [error, setError]                 = useState('');
-  const [reloadToken, setReloadToken]     = useState(0);
-  const [, setTick]                       = useState(0);
-
-  // Terminal data: { lanes, pending, cooperatives } from GET /trips/terminal.
-  const [terminalLanes, setTerminalLanes]         = useState([]);
-  const [terminalPending, setTerminalPending]     = useState([]);
-  const [cooperatives, setCooperatives]           = useState([]);
-  const [terminalLoading, setTerminalLoading]     = useState(true);
-  const [terminalError, setTerminalError]         = useState('');
-
-  // Assign-to-queue sheet.
-  const [assignTarget, setAssignTarget]   = useState(null);
-  const [assignBusyId, setAssignBusyId]   = useState(null);
-  const [assignError, setAssignError]     = useState('');
-  const [creatingQueue, setCreatingQueue] = useState(false);
-  const [createQueueError, setCreateQueueError] = useState('');
-
+  const [liveEtas, setLiveEtas] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [reloadToken, setReloadToken] = useState(0);
+  const [, setTick] = useState(0);
+  const [terminalLanes, setTerminalLanes] = useState([]);
+  const [terminalUnassigned, setTerminalUnassigned] = useState([]);
+  const [terminalLoading, setTerminalLoading] = useState(true);
+  const [terminalError, setTerminalError] = useState('');
   const [isScannerOpen, setIsScannerOpen] = useState(false);
   const [successMessage, setSuccessMessage] = useState('');
-
-  // Phones: which full-screen view is showing. From 1024px everything is visible at once.
   const [activeTab, setActiveTab] = useState('terminal');
-  const [sheetTripId, setSheetTripId]       = useState(null);
+  const [sheetTripId, setSheetTripId] = useState(null);
   const [selectedTripId, setSelectedTripId] = useState(null);
-
-  const successTimerRef  = useRef(null);
+  const successTimerRef = useRef(null);
   const terminalTimerRef = useRef(null);
-  const mapRef           = useRef(null);
-  const activeTripsRef   = useRef([]);
+  const mapRef = useRef(null);
+  const activeTripsRef = useRef([]);
   useEffect(() => { activeTripsRef.current = activeTrips; }, [activeTrips]);
 
-  // ── API fetching ──
   const mergeFixes = useCallback((pairs) => {
-    setLiveLocations((prev) => {
-      const next = { ...prev };
+    setLiveLocations((previous) => {
+      const next = { ...previous };
       for (const [tripId, raw] of pairs) {
         const fix = normaliseFix(raw);
         if (fix && (!next[tripId] || fix.lastSeen >= next[tripId].lastSeen)) next[tripId] = fix;
@@ -937,15 +287,13 @@ export default function DispatcherDashboard() {
       const response = await apiClient.get('/trips/live', { signal });
       const trips = Array.isArray(response.data) ? response.data : [];
       setActiveTrips(trips);
-      mergeFixes(trips.filter((t) => t.liveLocation).map((t) => [t.id, t.liveLocation]));
+      mergeFixes(trips.filter((trip) => trip.liveLocation).map((trip) => [trip.id, trip.liveLocation]));
       setError('');
     } catch (err) {
       if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
       setError('Failed to load live dispatcher data. Check your connection.');
       console.error('[DispatcherDashboard] fetchActiveTrips error:', err);
-    } finally {
-      setLoading(false);
-    }
+    } finally { setLoading(false); }
   }, [mergeFixes]);
 
   const fetchTerminalVans = useCallback(async (signal) => {
@@ -953,48 +301,41 @@ export default function DispatcherDashboard() {
       const response = await apiClient.get('/trips/terminal', { signal });
       const data = response.data;
       if (Array.isArray(data)) {
-        // Legacy shape: a plain array of lanes.
         setTerminalLanes(data);
-        setTerminalPending([]);
-        setCooperatives(data.filter((g) => g.cooperativeId).map((g) => ({ id: g.cooperativeId, name: g.cooperativeName })));
+        setTerminalUnassigned([]);
       } else {
         setTerminalLanes(Array.isArray(data?.lanes) ? data.lanes : []);
-        setTerminalPending(Array.isArray(data?.pending) ? data.pending : []);
-        setCooperatives(Array.isArray(data?.cooperatives) ? data.cooperatives : []);
+        // This is an exception display only, not a manual assignment queue.
+        // Normally the backend rejects check-in if the van has no approved cooperative.
+        setTerminalUnassigned(Array.isArray(data?.pending) ? data.pending : []);
       }
       setTerminalError('');
     } catch (err) {
       if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
       setTerminalError('Could not load the terminal line-up.');
       console.error('[DispatcherDashboard] fetchTerminalVans error:', err);
-    } finally {
-      setTerminalLoading(false);
-    }
+    } finally { setTerminalLoading(false); }
   }, []);
 
-  // Seat taps and status changes can arrive in bursts, so refresh the line-up once they settle.
   const scheduleTerminalRefresh = useCallback(() => {
     clearTimeout(terminalTimerRef.current);
     terminalTimerRef.current = setTimeout(() => fetchTerminalVans(), 500);
   }, [fetchTerminalVans]);
 
-  // Safety-net poll in case a socket event is missed.
   useEffect(() => {
-    const id = setInterval(() => {
-      const ctrl = new AbortController();
-      fetchActiveTrips(ctrl.signal);
-      fetchTerminalVans(ctrl.signal);
+    const interval = setInterval(() => {
+      const controller = new AbortController();
+      fetchActiveTrips(controller.signal);
+      fetchTerminalVans(controller.signal);
     }, REFETCH_INTERVAL_MS);
-    return () => clearInterval(id);
+    return () => clearInterval(interval);
   }, [fetchActiveTrips, fetchTerminalVans]);
 
-  // Keeps "updated 12s ago" labels fresh.
   useEffect(() => {
-    const id = setInterval(() => setTick((n) => n + 1), 15_000);
-    return () => clearInterval(id);
+    const interval = setInterval(() => setTick((value) => value + 1), 15_000);
+    return () => clearInterval(interval);
   }, []);
 
-  // ── WebSockets ──
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
@@ -1003,158 +344,90 @@ export default function DispatcherDashboard() {
     fetchTerminalVans(controller.signal);
 
     const handleInitialLocations = (pairs = []) => { if (Array.isArray(pairs)) mergeFixes(pairs); };
-
     const handleVanMoved = (data) => { if (data?.tripId) mergeFixes([[data.tripId, data]]); };
-
     const handleSeatUpdate = (data) => {
       if (!data?.tripId || typeof data.availableSeats !== 'number') return;
-      setActiveTrips((prev) => prev.map((t) => (t.id === data.tripId
-        ? { ...t, seatInfo: { availableSeats: data.availableSeats, totalSeats: data.totalSeats } } : t)));
-      scheduleTerminalRefresh(); // boarding vans in the line-up show seats too
+      setActiveTrips((previous) => previous.map((trip) => trip.id === data.tripId ? { ...trip, seatInfo: { availableSeats: data.availableSeats, totalSeats: data.totalSeats } } : trip));
+      scheduleTerminalRefresh();
     };
-
     const dropTripState = (tripId) => {
-      setLiveLocations((prev) => { if (!(tripId in prev)) return prev; const n = { ...prev }; delete n[tripId]; return n; });
-      setLiveEtas((prev) => { if (!(tripId in prev)) return prev; const n = { ...prev }; delete n[tripId]; return n; });
+      setLiveLocations((previous) => { if (!(tripId in previous)) return previous; const next = { ...previous }; delete next[tripId]; return next; });
+      setLiveEtas((previous) => { if (!(tripId in previous)) return previous; const next = { ...previous }; delete next[tripId]; return next; });
     };
-
-    const handleTripStatusChanged = ({ tripId, status, trip }) => {
+    const handleTripStatusChanged = ({ tripId, status, trip } = {}) => {
       if (!tripId) return;
       const finished = status === 'COMPLETED' || status === 'CANCELLED';
-
-      // A new leg starts with a fresh ETA.
-      const before = activeTripsRef.current.find((t) => t.id === tripId);
+      const before = activeTripsRef.current.find((item) => item.id === tripId);
       if (before && trip?.direction && before.direction !== trip.direction) {
-        setLiveEtas((prev) => { const n = { ...prev }; delete n[tripId]; return n; });
+        setLiveEtas((previous) => { const next = { ...previous }; delete next[tripId]; return next; });
       }
-
-      setActiveTrips((prev) => {
-        if (finished) return prev.filter((t) => t.id !== tripId);
-        if (prev.some((t) => t.id === tripId)) return prev.map((t) => (t.id === tripId ? { ...t, status, ...(trip || {}) } : t));
-        return trip ? [trip, ...prev] : prev;
+      setActiveTrips((previous) => {
+        if (finished) return previous.filter((item) => item.id !== tripId);
+        if (previous.some((item) => item.id === tripId)) return previous.map((item) => item.id === tripId ? { ...item, status, ...(trip || {}) } : item);
+        return trip ? [trip, ...previous] : previous;
       });
       if (finished) {
         dropTripState(tripId);
-        setSheetTripId((cur) => (cur === tripId ? null : cur));
-        // If this van was open in the assign sheet, it can no longer be assigned.
-        setAssignTarget((cur) => (cur?.tripId === tripId ? null : cur));
+        setSheetTripId((current) => current === tripId ? null : current);
       }
-      // Check-in scans, queue assignments, exit scans, departures from the boarding slot
-      // and queue promotions all change the line-up.
+      // Check-in, queue promotion, and exit scans all refresh the cooperative lanes.
       scheduleTerminalRefresh();
     };
-
-    const handleTripDispatched = ({ trip }) => {
+    const handleTripDispatched = ({ trip } = {}) => {
       if (!trip?.id) return;
-      setActiveTrips((prev) => (prev.some((t) => t.id === trip.id) ? prev : [trip, ...prev]));
+      setActiveTrips((previous) => previous.some((item) => item.id === trip.id) ? previous : [trip, ...previous]);
+      scheduleTerminalRefresh();
     };
-
     const handleEtaUpdate = ({ tripId, eta, delayMinutes } = {}) => {
       if (!tripId || !eta) return;
-      setLiveEtas((prev) => ({ ...prev, [tripId]: { eta, delayMinutes: delayMinutes ?? 0 } }));
+      setLiveEtas((previous) => ({ ...previous, [tripId]: { eta, delayMinutes: delayMinutes ?? 0 } }));
     };
 
     socket.connect();
     socket.emit('subscribe_to_map');
-    socket.on('initial_locations',     handleInitialLocations);
-    socket.on('van_moved',             handleVanMoved);
+    socket.on('initial_locations', handleInitialLocations);
+    socket.on('van_moved', handleVanMoved);
     socket.on('seat_update_broadcast', handleSeatUpdate);
-    socket.on('trip_status_changed',   handleTripStatusChanged);
-    socket.on('trip_dispatched',       handleTripDispatched);
-    socket.on('eta_update',            handleEtaUpdate);
+    socket.on('trip_status_changed', handleTripStatusChanged);
+    socket.on('trip_dispatched', handleTripDispatched);
+    socket.on('eta_update', handleEtaUpdate);
 
     return () => {
       controller.abort();
-      socket.off('initial_locations',     handleInitialLocations);
-      socket.off('van_moved',             handleVanMoved);
+      socket.off('initial_locations', handleInitialLocations);
+      socket.off('van_moved', handleVanMoved);
       socket.off('seat_update_broadcast', handleSeatUpdate);
-      socket.off('trip_status_changed',   handleTripStatusChanged);
-      socket.off('trip_dispatched',       handleTripDispatched);
-      socket.off('eta_update',            handleEtaUpdate);
+      socket.off('trip_status_changed', handleTripStatusChanged);
+      socket.off('trip_dispatched', handleTripDispatched);
+      socket.off('eta_update', handleEtaUpdate);
       socket.disconnect();
       clearTimeout(successTimerRef.current);
       clearTimeout(terminalTimerRef.current);
     };
   }, [fetchActiveTrips, fetchTerminalVans, mergeFixes, scheduleTerminalRefresh, reloadToken]);
 
-  // ── Callbacks ──
   const showSuccess = useCallback((message) => {
     setSuccessMessage(message);
     clearTimeout(successTimerRef.current);
     successTimerRef.current = setTimeout(() => setSuccessMessage(''), SUCCESS_TOAST_TTL);
   }, []);
 
-  const openAssign = useCallback((target) => {
-    if (!target?.tripId) return;
-    setSheetTripId(null);
-    setSelectedTripId(null);
-    setAssignError('');
-    setCreateQueueError('');
-    setAssignTarget(target);
-  }, []);
-
-  const closeAssign = useCallback(() => {
-    setAssignTarget(null);
-    setAssignError('');
-    setCreateQueueError('');
-  }, []);
-
-  // PATCH /trips/:id/queue { cooperativeId } — boards immediately if the slot is free, otherwise queues.
-  const handleAssign = useCallback(async (cooperativeId) => {
-    if (!assignTarget?.tripId || assignBusyId) return;
-    setAssignBusyId(cooperativeId);
-    setAssignError('');
-    try {
-      const res = await apiClient.patch(`/trips/${assignTarget.tripId}/queue`, { cooperativeId });
-      showSuccess(res?.data?.message ?? `${assignTarget.plate} assigned.`);
-      setAssignTarget(null);
-      fetchActiveTrips();
-      fetchTerminalVans();
-    } catch (err) {
-      setAssignError(apiErrorMessage(err, 'Could not assign the van to that queue. Please try again.'));
-      // The line-up may have changed under us (e.g. van already boarding), so refresh it.
-      fetchTerminalVans();
-    } finally {
-      setAssignBusyId(null);
-    }
-  }, [assignTarget, assignBusyId, fetchActiveTrips, fetchTerminalVans, showSuccess]);
-
-  // POST a new cooperative queue. Returns true on success so the sheet can close its form.
-  const handleCreateQueue = useCallback(async (name) => {
-    setCreatingQueue(true);
-    setCreateQueueError('');
-    try {
-      await apiClient.post(COOPERATIVES_ENDPOINT, { name });
-      await fetchTerminalVans();
-      return true;
-    } catch (err) {
-      setCreateQueueError(apiErrorMessage(err, 'Could not add the queue.'));
-      return false;
-    } finally {
-      setCreatingQueue(false);
-    }
-  }, [fetchTerminalVans]);
-
-  // After a scan the line-up has changed, so on a phone jump to the Terminal tab to show the result.
-  // A check-in scan returns { needsQueue: true, trip }: open the queue picker straight away.
-  const handleScanSuccess = useCallback((result) => {
-    const message = typeof result === 'string' ? result : result?.message;
-    showSuccess(message || 'QR scan successful.');
-    setSheetTripId(null);
-    setSelectedTripId(null);
-    fetchActiveTrips();
-    fetchTerminalVans();
-    if (!isDesktopViewport()) setActiveTab('terminal');
-    if (result && typeof result === 'object' && result.needsQueue && result.trip?.id) {
-      openAssign(assignTargetFromTrip(result.trip));
-    }
-  }, [fetchActiveTrips, fetchTerminalVans, showSuccess, openAssign]);
-
   const openTrip = useCallback((tripId) => { setSheetTripId(tripId); setSelectedTripId(tripId); }, []);
   const closeSheet = useCallback(() => { setSheetTripId(null); setSelectedTripId(null); }, []);
   const openScanner = useCallback(() => { setSheetTripId(null); setSelectedTripId(null); setIsScannerOpen(true); }, []);
 
-  // "Show on map": on phones this switches to the Map tab and keeps the van highlighted.
+  const handleScanSuccess = useCallback((result) => {
+    const message = typeof result === 'string' ? result : result?.message;
+    showSuccess(message || 'QR scan successful. Refreshing cooperative queues.');
+    setSheetTripId(null);
+    setSelectedTripId(null);
+    // The backend is authoritative: it decides whether this was check-in or exit,
+    // assigns the van to its approved cooperative, and promotes the next van if needed.
+    fetchActiveTrips();
+    fetchTerminalVans();
+    if (!isDesktopViewport()) setActiveTab('terminal');
+  }, [fetchActiveTrips, fetchTerminalVans, showSuccess]);
+
   const focusOnMap = useCallback((trip) => {
     const { position } = resolvePosition(trip, liveLocations[trip.id]);
     const phone = !isDesktopViewport();
@@ -1163,7 +436,8 @@ export default function DispatcherDashboard() {
   }, [liveLocations]);
 
   const handleLogout = useCallback(async () => {
-    try { await apiClient.post('/auth/logout'); } catch (err) { console.error('[DispatcherDashboard] Logout error:', err); }
+    try { await apiClient.post('/auth/logout'); }
+    catch (err) { console.error('[DispatcherDashboard] Logout error:', err); }
     finally {
       localStorage.removeItem('token');
       localStorage.removeItem('user');
@@ -1171,263 +445,73 @@ export default function DispatcherDashboard() {
     }
   }, [navigate]);
 
-  // ── Derived data ──
-  // Normalised lanes, including empty ones (the assign sheet needs them to describe each queue).
-  const allLanes = useMemo(() => terminalLanes.map((g) => ({
-    ...g,
-    departing: Array.isArray(g.departing) ? g.departing : [],
-    boarding: Array.isArray(g.boarding) ? g.boarding : [],
-    queued: Array.isArray(g.queued) ? g.queued : [],
+  const allLanes = useMemo(() => terminalLanes.map((group) => ({
+    ...group,
+    departing: Array.isArray(group.departing) ? group.departing : [],
+    boarding: Array.isArray(group.boarding) ? group.boarding : [],
+    queued: Array.isArray(group.queued) ? group.queued : [],
   })), [terminalLanes]);
-
-  // Only cooperatives that actually have a van in line (including vans waiting for their exit scan).
-  const lanes = useMemo(
-    () => allLanes.filter((g) => g.departing.length + g.boarding.length + g.queued.length > 0),
-    [allLanes],
-  );
-
-  const boardingCount = lanes.reduce((n, g) => n + g.boarding.length, 0);
-  const queuedCount   = lanes.reduce((n, g) => n + g.queued.length, 0);
-  const lineUpCount   = lanes.reduce((n, g) => n + g.departing.length + g.boarding.length + g.queued.length, 0);
-  const pendingCount  = terminalPending.length;
+  const lanes = useMemo(() => allLanes.filter((group) => group.departing.length + group.boarding.length + group.queued.length > 0), [allLanes]);
+  const boardingCount = lanes.reduce((total, group) => total + group.boarding.length, 0);
+  const queuedCount = lanes.reduce((total, group) => total + group.queued.length, 0);
+  const lineUpCount = lanes.reduce((total, group) => total + group.departing.length + group.boarding.length + group.queued.length, 0);
 
   const incomingTrips = useMemo(() => activeTrips.filter(isIncoming).sort((a, b) => {
-    const ea = liveEtas[a.id]?.eta ? new Date(liveEtas[a.id].eta).getTime() : Infinity;
-    const eb = liveEtas[b.id]?.eta ? new Date(liveEtas[b.id].eta).getTime() : Infinity;
-    return ea - eb || new Date(a.scheduledTime ?? 0) - new Date(b.scheduledTime ?? 0);
+    const etaA = liveEtas[a.id]?.eta ? new Date(liveEtas[a.id].eta).getTime() : Infinity;
+    const etaB = liveEtas[b.id]?.eta ? new Date(liveEtas[b.id].eta).getTime() : Infinity;
+    return etaA - etaB || new Date(a.scheduledTime ?? 0) - new Date(b.scheduledTime ?? 0);
   }), [activeTrips, liveEtas]);
-
   const awaitingScanCount = activeTrips.filter(isAwaitingScan).length;
   const exitCount = activeTrips.filter(isReadyToExit).length;
-  const liveCount = activeTrips.filter((t) => resolvePosition(t, liveLocations[t.id]).isLive).length;
+  const liveCount = activeTrips.filter((trip) => resolvePosition(trip, liveLocations[trip.id]).isLive).length;
 
-  // One marker per van that has a live fix (a driver's simultaneous trips share it).
   const markerGroups = useMemo(() => {
     const groups = new Map();
     for (const trip of activeTrips) {
-      const r = resolvePosition(trip, liveLocations[trip.id]);
-      if (!r.position) continue;
+      const resolved = resolvePosition(trip, liveLocations[trip.id]);
+      if (!resolved.position) continue;
       const vanKey = trip.van?.id ?? trip.vanId ?? trip.id;
-      const key = r.isLive ? `van:${vanKey}` : `trip:${trip.id}`;
-      if (!groups.has(key)) groups.set(key, { key, position: r.position, isLive: r.isLive, trips: [] });
+      const key = resolved.isLive ? `van:${vanKey}` : `trip:${trip.id}`;
+      if (!groups.has(key)) groups.set(key, { key, position: resolved.position, isLive: resolved.isLive, trips: [] });
       groups.get(key).trips.push(trip);
     }
-    return Array.from(groups.values()).map((g) => ({
-      ...g,
-      primary: g.trips.find((t) => t.id === selectedTripId)
-        ?? [...g.trips].sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))[0],
+    return Array.from(groups.values()).map((group) => ({
+      ...group,
+      primary: group.trips.find((trip) => trip.id === selectedTripId) ?? [...group.trips].sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))[0],
     }));
   }, [activeTrips, liveLocations, selectedTripId]);
 
-  const sheetTrip = activeTrips.find((t) => t.id === sheetTripId) ?? null;
-  const siblings = sheetTrip
-    ? activeTrips.filter((t) => t.id !== sheetTrip.id && (t.van?.id ?? t.vanId) === (sheetTrip.van?.id ?? sheetTrip.vanId))
-    : [];
+  const sheetTrip = activeTrips.find((trip) => trip.id === sheetTripId) ?? null;
+  const siblings = sheetTrip ? activeTrips.filter((trip) => trip.id !== sheetTrip.id && (trip.van?.id ?? trip.vanId) === (sheetTrip.van?.id ?? sheetTrip.vanId)) : [];
 
-  // ── Render states ──
-  const shell = (children) => (
-    <div className="ui-root" data-theme={theme} style={{ height: '100dvh' }}>
-      <style>{THEME_CSS}</style>
-      {children}
+  const shell = (children) => <div className="ui-root" data-theme={theme} style={{ height: '100dvh' }}><style>{THEME_CSS}</style>{children}</div>;
+
+  if (loading) return shell(<div className="flex h-full items-center justify-center p-6"><Card className="flex items-center gap-3 px-5 py-4"><Spinner className="c-primary h-5 w-5" /><span className="font-bold">Connecting to terminal…</span></Card></div>);
+  if (error) return shell(<div className="flex h-full items-center justify-center p-6"><Card className="w-full max-w-md space-y-4 p-6 text-center"><h1 className="text-xl font-extrabold">Dispatcher dashboard</h1><Notice>{error}</Notice><Btn variant="primary" size="lg" className="w-full" onClick={() => setReloadToken((value) => value + 1)}>Retry</Btn></Card></div>);
+
+  const terminalSection = <div className="space-y-4">
+    {terminalError && <Notice>{terminalError}</Notice>}
+    {terminalUnassigned.length > 0 && <Notice tone="warn">{terminalUnassigned.length} terminal trip(s) have no cooperative queue. Check the van's approved cooperative assignment in the admin area. This dashboard cannot manually assign a queue.</Notice>}
+    {exitCount > 0 && <Card className="flex items-center gap-3 p-4"><span className="chip-warn flex h-11 w-11 shrink-0 items-center justify-center rounded-full"><Icon name="scan" /></span><div className="min-w-0 flex-1"><p className="font-extrabold"><span className="num">{exitCount}</span> {exitCount === 1 ? 'van is' : 'vans are'} ready to leave</p><p className="c-muted text-sm font-medium">Scan each van's QR to record departure and release its cooperative boarding slot.</p></div><Btn variant="primary" size="sm" onClick={openScanner}>Scan</Btn></Card>}
+    <div><SectionHeader title="Heading to the terminal" count={incomingTrips.length} hint="Scan each van's QR when it arrives. Its approved cooperative queue is assigned automatically." /><Card className="overflow-hidden">{incomingTrips.length === 0 ? <EmptyState icon="van" title="No vans on the way">Vans appear here once drivers leave their municipality.</EmptyState> : <ul className="ui-divide">{incomingTrips.map((trip) => <TripRow key={trip.id} trip={trip} fix={liveLocations[trip.id]} eta={liveEtas[trip.id]} onOpen={openTrip} />)}</ul>}</Card></div>
+    <div><SectionHeader title="Cooperative terminal queues" count={lineUpCount} hint="Each cooperative has its own boarding slot and FIFO waiting line." />{terminalLoading ? <Card><p className="c-muted flex items-center justify-center gap-2 py-10 text-sm font-semibold"><Spinner />Loading line-up…</p></Card> : lanes.length === 0 ? <Card><EmptyState icon="scan" title="No vans in the terminal queues">Scan an arriving van to check it in automatically. Scan it again when it is ready to leave.</EmptyState></Card> : <div className="space-y-3">{lanes.map((group) => <CooperativeLane key={group.cooperativeId ?? group.cooperativeName} group={group} onOpen={openTrip} />)}</div>}</div>
+  </div>;
+
+  const fleetSection = <div><SectionHeader title="Live fleet" count={activeTrips.length} /><Card className="overflow-hidden">{activeTrips.length === 0 ? <EmptyState icon="van" title="No active trips">Trips appear here when drivers start them.</EmptyState> : <ul className="ui-divide">{activeTrips.map((trip) => <TripRow key={trip.id} trip={trip} fix={liveLocations[trip.id]} eta={liveEtas[trip.id]} onOpen={openTrip} />)}</ul>}</Card></div>;
+
+  return shell(<div className="flex h-full flex-col overflow-hidden">
+    <header className="ui-header z-30 shrink-0"><div className="ui-pad flex h-14 items-center gap-3 lg:h-16"><span className="b-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"><Icon name="van" /></span><div className="min-w-0 flex-1"><p className="truncate text-base font-extrabold leading-tight tracking-tight">Terminalink</p><p className="c-muted text-xs font-semibold leading-tight">Dispatcher</p></div><Btn variant="ghost" size="icon" onClick={toggleTheme} aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}><Icon name={theme === 'dark' ? 'sun' : 'moon'} /></Btn><Btn onClick={handleLogout}><Icon name="logout" className="h-[18px] w-[18px]" />Logout</Btn></div></header>
+    {successMessage && <div role="status" aria-live="polite" className="ui-toast-pos pointer-events-none fixed inset-x-0 z-[60] flex justify-center px-4"><div className="ui-toast pointer-events-auto flex max-w-md items-center gap-3 rounded-2xl px-4 py-3 text-sm font-bold"><Icon name="check" className="h-5 w-5 shrink-0" /><span className="min-w-0 flex-1 break-words">{successMessage}</span><button type="button" onClick={() => setSuccessMessage('')} aria-label="Dismiss" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg opacity-80"><Icon name="x" className="h-4 w-4" /></button></div></div>}
+    <div className="relative z-0 flex min-h-0 flex-1 overflow-hidden">
+      <aside className={`${activeTab === 'map' ? 'hidden' : 'flex'} ui-line min-w-0 flex-1 flex-col overflow-hidden lg:w-[26rem] lg:flex-none lg:border-r xl:w-[28rem]`}><div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-44 lg:pb-6"><div className="ui-pad space-y-4 pt-4 lg:pr-4"><div className="grid grid-cols-5 gap-1.5"><MetricTile label="Active" value={activeTrips.length} /><MetricTile label="Incoming" value={incomingTrips.length} tone="info" /><MetricTile label="Needs scan" value={awaitingScanCount} tone="warn" /><MetricTile label="Boarding" value={boardingCount} tone="ok" /><MetricTile label="In line" value={queuedCount} tone="violet" /></div><div className={activeTab === 'terminal' ? 'block' : 'hidden lg:block'}>{terminalSection}</div><div className={activeTab === 'fleet' ? 'block' : 'hidden lg:block'}>{fleetSection}</div></div></div></aside>
+      <main className={`${activeTab === 'map' ? 'block' : 'hidden'} relative z-0 flex-1 lg:block`} style={{ background: 'var(--surface-2)' }}><MapContainer center={MAP_CENTER} zoom={MAP_ZOOM} className="h-full w-full" ref={mapRef} zoomControl={false}><MapInvalidator active={activeTab === 'map'} /><ZoomControl position="topright" /><TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" /><Marker position={VIRAC_HUB} icon={hubIcon} />{markerGroups.map((group) => { const trip = group.primary; const fix = liveLocations[trip.id]; const moving = mpsToKph(fix?.speed) >= MOVING_HEADING_KMH; const heading = group.isLive && moving ? fix?.heading : null; const selected = group.trips.some((item) => item.id === selectedTripId); return <Marker key={group.key} position={group.position} icon={getVanMarkerIcon(trip.status, heading, selected)} zIndexOffset={selected ? 1000 : 0} eventHandlers={{ click: () => openTrip(trip.id) }} />; })}</MapContainer>
+        <div className="pointer-events-none absolute left-3 top-3 z-[1000] flex items-center gap-2"><span className="ui-map-overlay inline-flex items-center gap-2 rounded-full px-3 py-2 text-xs font-bold"><span className="relative flex h-2 w-2"><span className="relative inline-flex h-2 w-2 rounded-full" style={{ background: liveCount > 0 ? 'var(--primary)' : 'var(--muted)' }} /></span><span className="num">{liveCount}</span>{liveCount === 1 ? 'van' : 'vans'} live</span></div>
+        {activeTrips.length > 0 && liveCount === 0 && <div className="ui-map-overlay pointer-events-none absolute bottom-24 left-1/2 z-[1000] flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-center gap-2 rounded-2xl px-4 py-3 text-center text-xs font-bold lg:bottom-6"><Spinner className="h-4 w-4" />Waiting for drivers to start sharing GPS…</div>}
+      </main>
     </div>
-  );
-
-  if (loading) {
-    return shell(
-      <div className="flex h-full items-center justify-center p-6">
-        <Card className="flex items-center gap-3 px-5 py-4"><Spinner className="c-primary h-5 w-5" /><span className="font-bold">Connecting to terminal…</span></Card>
-      </div>,
-    );
-  }
-
-  if (error) {
-    return shell(
-      <div className="flex h-full items-center justify-center p-6">
-        <Card className="w-full max-w-md space-y-4 p-6 text-center">
-          <h1 className="text-xl font-extrabold">Dispatcher dashboard</h1>
-          <Notice>{error}</Notice>
-          <Btn variant="primary" size="lg" className="w-full" onClick={() => setReloadToken((n) => n + 1)}>Retry</Btn>
-        </Card>
-      </div>,
-    );
-  }
-
-  const terminalSection = (
-    <div className="space-y-4">
-      {terminalError && <Notice>{terminalError}</Notice>}
-
-      {exitCount > 0 && (
-        <Card className="flex items-center gap-3 p-4">
-          <span className="chip-warn flex h-11 w-11 shrink-0 items-center justify-center rounded-full"><Icon name="scan" /></span>
-          <div className="min-w-0 flex-1">
-            <p className="font-extrabold"><span className="num">{exitCount}</span> {exitCount === 1 ? 'van is' : 'vans are'} ready to leave</p>
-            <p className="c-muted text-sm font-medium">Scan each van's QR to release it to its municipality.</p>
-          </div>
-          <Btn variant="primary" size="sm" onClick={openScanner}>Scan</Btn>
-        </Card>
-      )}
-
-      <div>
-        <SectionHeader title="Heading to the terminal" count={incomingTrips.length} hint="Scan each van's QR when it arrives." />
-        <Card className="overflow-hidden">
-          {incomingTrips.length === 0 ? (
-            <EmptyState icon="van" title="No vans on the way">Vans appear here once they leave their municipality.</EmptyState>
-          ) : (
-            <ul className="ui-divide">
-              {incomingTrips.map((t) => <TripRow key={t.id} trip={t} fix={liveLocations[t.id]} eta={liveEtas[t.id]} onOpen={openTrip} />)}
-            </ul>
-          )}
-        </Card>
-      </div>
-
-      {pendingCount > 0 && (
-        <div>
-          <SectionHeader title="Waiting for a queue" count={pendingCount} hint="Scanned in. Choose which cooperative's queue each van joins." />
-          <Card className="overflow-hidden">
-            <ul className="ui-divide">
-              {terminalPending.map((e) => <PendingEntry key={e.vanId} entry={e} onAssign={openAssign} />)}
-            </ul>
-          </Card>
-        </div>
-      )}
-
-      <div>
-        <SectionHeader title="Terminal line-up" count={lineUpCount} hint="One lane per cooperative, in the order vans were assigned." />
-        {terminalLoading ? (
-          <Card><p className="c-muted flex items-center justify-center gap-2 py-10 text-sm font-semibold"><Spinner /> Loading line-up…</p></Card>
-        ) : lanes.length === 0 ? (
-          <Card><EmptyState icon="scan" title="No vans in line">Scan a van's QR to check it in, then assign it to a cooperative's queue. Scan it again when it is ready to leave.</EmptyState></Card>
-        ) : (
-          <div className="space-y-3">
-            {lanes.map((g) => <CooperativeLane key={g.cooperativeId ?? 'unassigned'} group={g} onOpen={openTrip} />)}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-
-  const fleetSection = (
-    <div>
-      <SectionHeader title="Live fleet" count={activeTrips.length} />
-      <Card className="overflow-hidden">
-        {activeTrips.length === 0 ? (
-          <EmptyState icon="van" title="No active trips">Trips appear here when drivers start them.</EmptyState>
-        ) : (
-          <ul className="ui-divide">
-            {activeTrips.map((t) => <TripRow key={t.id} trip={t} fix={liveLocations[t.id]} eta={liveEtas[t.id]} onOpen={openTrip} />)}
-          </ul>
-        )}
-      </Card>
-    </div>
-  );
-
-  return shell(
-    <div className="flex h-full flex-col overflow-hidden">
-      {/* Header */}
-      <header className="ui-header z-30 shrink-0">
-        <div className="ui-pad flex h-14 items-center gap-3 lg:h-16">
-          <span className="b-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"><Icon name="van" /></span>
-          <div className="min-w-0 flex-1">
-            <p className="truncate text-base font-extrabold leading-tight tracking-tight">Terminalink</p>
-            <p className="c-muted text-xs font-semibold leading-tight">Dispatcher</p>
-          </div>
-          <Btn variant="ghost" size="icon" onClick={toggleTheme} aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
-            <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
-          </Btn>
-          <Btn onClick={handleLogout}><Icon name="logout" className="h-[18px] w-[18px]" /> Logout</Btn>
-        </div>
-      </header>
-
-      {successMessage && (
-        <div role="status" aria-live="polite" className="ui-toast-pos pointer-events-none fixed inset-x-0 z-[60] flex justify-center px-4">
-          <div className="ui-toast pointer-events-auto flex max-w-md items-center gap-3 rounded-2xl px-4 py-3 text-sm font-bold">
-            <Icon name="check" className="h-5 w-5 shrink-0" />
-            <span className="min-w-0 flex-1 break-words">{successMessage}</span>
-            <button onClick={() => setSuccessMessage('')} aria-label="Dismiss" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg opacity-80"><Icon name="x" className="h-4 w-4" /></button>
-          </div>
-        </div>
-      )}
-
-      {/* Body */}
-      <div className="relative z-0 flex min-h-0 flex-1 overflow-hidden">
-        {/* Sidebar (phones: full-screen Terminal / Fleet tabs; desktop: both, stacked) */}
-        <aside className={`${activeTab === 'map' ? 'hidden' : 'flex'} ui-line min-w-0 flex-1 flex-col overflow-hidden lg:w-[26rem] lg:flex-none lg:border-r xl:w-[28rem]`}>
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-44 lg:pb-6">
-            <div className="ui-pad space-y-4 pt-4 lg:pr-4">
-              <div className="grid grid-cols-5 gap-1.5">
-                <MetricTile label="Active" value={activeTrips.length} />
-                <MetricTile label="Incoming" value={incomingTrips.length} tone="info" />
-                <MetricTile label="Waiting" value={pendingCount} tone="warn" />
-                <MetricTile label="Boarding" value={boardingCount} tone="ok" />
-                <MetricTile label="In line" value={queuedCount} tone="violet" />
-              </div>
-              <div className={activeTab === 'terminal' ? 'block' : 'hidden lg:block'}>{terminalSection}</div>
-              <div className={activeTab === 'fleet' ? 'block' : 'hidden lg:block'}>{fleetSection}</div>
-            </div>
-          </div>
-        </aside>
-
-        {/* Map (phones: its own tab) */}
-        <main className={`${activeTab === 'map' ? 'block' : 'hidden'} relative z-0 flex-1 lg:block`} style={{ background: 'var(--surface-2)' }}>
-          <MapContainer center={MAP_CENTER} zoom={MAP_ZOOM} className="h-full w-full" ref={mapRef} zoomControl={false}>
-            <MapInvalidator active={activeTab === 'map'} />
-            <ZoomControl position="topright" />
-            <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-
-            <Marker position={VIRAC_HUB} icon={hubIcon} />
-
-            {markerGroups.map((group) => {
-              const trip = group.primary;
-              const fix = liveLocations[trip.id];
-              const moving = (mpsToKph(fix?.speed)) >= MOVING_HEADING_KMH;
-              const heading = group.isLive && moving ? fix?.heading : null;
-              const selected = group.trips.some((t) => t.id === selectedTripId);
-              const pending = !group.isLive && isPendingQueue(trip);
-              return (
-                <Marker key={group.key} position={group.position} icon={getVanMarkerIcon(trip.status, heading, selected, pending)}
-                  zIndexOffset={selected ? 1000 : 0} eventHandlers={{ click: () => openTrip(trip.id) }} />
-              );
-            })}
-          </MapContainer>
-
-          <div className="pointer-events-none absolute left-3 top-3 z-[1000] flex items-center gap-2">
-            <span className="ui-map-overlay inline-flex items-center gap-2 rounded-full px-3 py-2 text-xs font-bold">
-              <span className="relative flex h-2 w-2">
-                {liveCount > 0 && <span className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-70" style={{ background: 'var(--primary)' }} />}
-                <span className="relative inline-flex h-2 w-2 rounded-full" style={{ background: liveCount > 0 ? 'var(--primary)' : 'var(--muted)' }} />
-              </span>
-              <span className="num">{liveCount}</span> {liveCount === 1 ? 'van' : 'vans'} live
-            </span>
-          </div>
-
-          {activeTrips.length > 0 && liveCount === 0 && (
-            <div className="ui-map-overlay pointer-events-none absolute bottom-24 left-1/2 z-[1000] flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-center gap-2 rounded-2xl px-4 py-3 text-center text-xs font-bold lg:bottom-6">
-              <Spinner className="h-4 w-4" /> Waiting for drivers to start sharing GPS…
-            </div>
-          )}
-        </main>
-      </div>
-
-      {/* Floating scan button (phones) */}
-      <button type="button" onClick={openScanner}
-        className="ui-btn b-primary fixed right-4 z-40 inline-flex h-14 items-center gap-2 rounded-2xl px-5 text-base font-extrabold lg:hidden"
-        style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 4.75rem)', boxShadow: '0 8px 24px rgba(0,135,61,.35)' }}>
-        <Icon name="scan" className="h-6 w-6" /> Scan QR
-        {awaitingScanCount > 0 && <span className="num rounded-full px-2 text-sm" style={{ background: 'var(--on-primary)', color: 'var(--primary)' }}>{awaitingScanCount}</span>}
-      </button>
-
-      <BottomNav tab={activeTab} onChange={setActiveTab}
-        counts={{ terminal: lineUpCount + pendingCount, fleet: activeTrips.length, map: 0 }} />
-
-      <TripSheet trip={sheetTrip} fix={sheetTrip ? liveLocations[sheetTrip.id] : null} eta={sheetTrip ? liveEtas[sheetTrip.id] : null}
-        siblings={siblings} onClose={closeSheet} onShowOnMap={focusOnMap} onOpenOther={openTrip} onScan={openScanner} onAssign={openAssign} />
-
-      <AssignSheet target={assignTarget} cooperatives={cooperatives} lanes={allLanes}
-        busyId={assignBusyId} error={assignError} onClose={closeAssign} onPick={handleAssign}
-        onCreate={handleCreateQueue} creating={creatingQueue} createError={createQueueError} />
-
-      <QRScannerModal isOpen={isScannerOpen} onClose={() => setIsScannerOpen(false)} onSuccess={handleScanSuccess} />
-    </div>,
-  );
+    <button type="button" onClick={openScanner} className="ui-btn b-primary fixed right-4 z-40 inline-flex h-14 items-center gap-2 rounded-2xl px-5 text-base font-extrabold lg:hidden" style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 4.75rem)', boxShadow: '0 8px 24px rgba(0,135,61,.35)' }}><Icon name="scan" className="h-6 w-6" />Scan QR{awaitingScanCount > 0 && <span className="num rounded-full px-2 text-sm" style={{ background: 'var(--on-primary)', color: 'var(--primary)' }}>{awaitingScanCount}</span>}</button>
+    <BottomNav tab={activeTab} onChange={setActiveTab} counts={{ terminal: lineUpCount + terminalUnassigned.length, fleet: activeTrips.length, map: 0 }} />
+    <TripSheet trip={sheetTrip} fix={sheetTrip ? liveLocations[sheetTrip.id] : null} eta={sheetTrip ? liveEtas[sheetTrip.id] : null} siblings={siblings} onClose={closeSheet} onShowOnMap={focusOnMap} onOpenOther={openTrip} onScan={openScanner} />
+    <QRScannerModal isOpen={isScannerOpen} onClose={() => setIsScannerOpen(false)} onSuccess={handleScanSuccess} />
+  </div>);
 }
