@@ -193,11 +193,13 @@ function describeApiError(err, fallback) {
 const isCanceled = (err) => err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED';
 
 function handleAuthFailure(err) {
-  if (err?.response?.status === 401 || err?.response?.status === 403) {
+  if (err?.response?.status === 401) {
+    localStorage.removeItem('token');
     localStorage.removeItem('user');
     window.location.replace('/login');
     return true;
   }
+
   return false;
 }
 
@@ -666,89 +668,116 @@ function ApplicationSheet({
   const [reason, setReason] = useState('');
   const [selectedCooperativeId, setSelectedCooperativeId] = useState('');
 
+  // Only active cooperatives that serve the driver's requested municipality
+  // are eligible for assignment.
   const eligibleCooperatives = useMemo(() => {
     if (!app?.requestedMunicipalityId) return [];
 
-    return cooperatives.filter((cooperative) =>
-      cooperative.isActive !== false &&
-      Array.isArray(cooperative.municipalities) &&
-      cooperative.municipalities.some(
-        (municipality) =>
-          municipality.id === app.requestedMunicipalityId,
-      ),
-    );
+    return cooperatives.filter((cooperative) => {
+      return (
+        cooperative.isActive === true &&
+        Array.isArray(cooperative.municipalities) &&
+        cooperative.municipalities.some(
+          (municipality) =>
+            municipality.id === app.requestedMunicipalityId
+        )
+      );
+    });
   }, [app?.requestedMunicipalityId, cooperatives]);
 
   const selectedCooperative = eligibleCooperatives.find(
-    (cooperative) => cooperative.id === selectedCooperativeId,
+    (cooperative) => cooperative.id === selectedCooperativeId
   );
 
+  // Reset form state only when a different application is opened.
   useEffect(() => {
     setStep('review');
     setReason('');
+    setSelectedCooperativeId('');
+  }, [app?.id]);
 
-    if (!app) {
-      setSelectedCooperativeId('');
-      return;
-    }
+  // Preselect the applicant's requested cooperative only when it is eligible.
+  // Otherwise, require the admin to make an explicit selection.
+  useEffect(() => {
+    if (!app) return;
 
-    const preferredCooperative = eligibleCooperatives.find(
-      (cooperative) => cooperative.id === app.requestedCooperativeId,
-    );
+    setSelectedCooperativeId((current) => {
+      const currentIsEligible = eligibleCooperatives.some(
+        (cooperative) => cooperative.id === current
+      );
 
-    setSelectedCooperativeId(
-      preferredCooperative?.id ??
-      eligibleCooperatives[0]?.id ??
-      '',
-    );
-  }, [app?.id, cooperatives, eligibleCooperatives]);
+      if (current && currentIsEligible) {
+        return current;
+      }
 
-  const footer = !app ? null : step === 'review' ? (
-    <div className="grid grid-cols-2 gap-3">
-      <Btn
-        variant="danger"
-        size="lg"
-        onClick={() => setStep('reject')}
-        disabled={approving}
-      >
-        Reject
-      </Btn>
+      const requestedCooperative = eligibleCooperatives.find(
+        (cooperative) =>
+          cooperative.id === app.requestedCooperativeId
+      );
 
-      <Btn
-        variant="primary"
-        size="lg"
-        onClick={() => onApprove(app, selectedCooperativeId)}
-        disabled={
-          approving ||
-          cooperativesLoading ||
-          !selectedCooperativeId
-        }
-      >
-        {approving ? <Spinner /> : <Icon name="check" />}
-        Approve
-      </Btn>
-    </div>
-  ) : (
-    <div className="grid grid-cols-2 gap-3">
-      <Btn
-        size="lg"
-        onClick={() => setStep('review')}
-        disabled={rejecting}
-      >
-        Back
-      </Btn>
+      return requestedCooperative?.id ?? '';
+    });
+  }, [
+    app?.id,
+    app?.requestedCooperativeId,
+    eligibleCooperatives,
+  ]);
 
-      <Btn
-        variant="dangerSolid"
-        size="lg"
-        onClick={() => onReject(app, reason)}
-        disabled={rejecting}
-      >
-        {rejecting ? <Spinner /> : null}
-        Confirm reject
-      </Btn>
-    </div>
-  );
+  const canApprove =
+    Boolean(selectedCooperativeId) &&
+    !cooperativesLoading &&
+    !approving &&
+    !rejecting;
+
+  const footer = !app
+    ? null
+    : step === 'review'
+      ? (
+        <div className="grid grid-cols-2 gap-3">
+          <Btn
+            variant="danger"
+            size="lg"
+            onClick={() => setStep('reject')}
+            disabled={approving || rejecting}
+          >
+            Reject
+          </Btn>
+
+          <Btn
+            variant="primary"
+            size="lg"
+            onClick={() => {
+              if (!selectedCooperativeId) return;
+              onApprove(app, selectedCooperativeId);
+            }}
+            disabled={!canApprove}
+          >
+            {approving ? <Spinner /> : <Icon name="check" />}
+            Approve
+          </Btn>
+        </div>
+      )
+      : (
+        <div className="grid grid-cols-2 gap-3">
+          <Btn
+            size="lg"
+            onClick={() => setStep('review')}
+            disabled={rejecting}
+          >
+            Back
+          </Btn>
+
+          <Btn
+            variant="dangerSolid"
+            size="lg"
+            onClick={() => onReject(app, reason)}
+            disabled={rejecting}
+          >
+            {rejecting ? <Spinner /> : <Icon name="trash" />}
+            Confirm reject
+          </Btn>
+        </div>
+      );
 
   return (
     <Sheet
@@ -758,6 +787,7 @@ function ApplicationSheet({
       title={app?.name ?? ''}
       subtitle="Driver application"
       footer={footer}
+      wide
     >
       {app && (
         <div className="space-y-4">
@@ -777,125 +807,195 @@ function ApplicationSheet({
                 </div>
               )}
 
-              <dl>
-                <DetailRow label="Driver ID">
-                  {app.driverId ?? '—'}
-                </DetailRow>
+              <section>
+                <h3 className="mb-2 text-sm font-extrabold">
+                  Applicant information
+                </h3>
 
-                <DetailRow label="Van plate">
-                  <span className="num">
-                    {app.assignedVan?.plateNumber ?? '—'}
-                  </span>
-                </DetailRow>
+                <dl>
+                  <DetailRow label="Driver ID">
+                    {app.driverId ?? '—'}
+                  </DetailRow>
 
-                <DetailRow label="Van capacity">
-                  {app.assignedVan?.capacity
-                    ? `${app.assignedVan.capacity} seats`
-                    : '—'}
-                </DetailRow>
+                  <DetailRow label="Contact number">
+                    {app.contactNumber || '—'}
+                  </DetailRow>
 
-                <DetailRow label="Contact">
-                  {app.contactNumber || '—'}
-                </DetailRow>
+                  <DetailRow label="Registered van">
+                    <span className="num">
+                      {app.assignedVan?.plateNumber ?? '—'}
+                    </span>
+                  </DetailRow>
 
-                <DetailRow label="Applied">
-                  {formatTimestamp(app.createdAt)}
-                </DetailRow>
+                  <DetailRow label="Van capacity">
+                    {app.assignedVan?.capacity
+                      ? `${app.assignedVan.capacity} seats`
+                      : '—'}
+                  </DetailRow>
 
-                <DetailRow label="Requested municipality">
-                  {app.requestedMunicipality?.name ?? 'Not specified'}
-                </DetailRow>
+                  <DetailRow label="Application date">
+                    {formatTimestamp(app.createdAt)}
+                  </DetailRow>
 
-                <DetailRow label="Requested cooperative">
-                  {app.requestedCooperative?.name ?? 'Not specified'}
-                </DetailRow>
-              </dl>
+                  <DetailRow label="Requested municipality">
+                    {app.requestedMunicipality?.name ?? 'Not specified'}
+                  </DetailRow>
 
-              <div className="space-y-2">
-                <Field
-                  label="Approved cooperative assignment"
-                  required
-                  hint="Choose an active cooperative serving the driver's requested municipality."
-                >
-                  <select
-                    value={selectedCooperativeId}
-                    onChange={(event) =>
-                      setSelectedCooperativeId(event.target.value)
-                    }
-                    disabled={
-                      cooperativesLoading ||
-                      eligibleCooperatives.length === 0
-                    }
-                    className="ui-input h-12 w-full rounded-xl px-3.5 font-medium"
-                  >
-                    <option value="">
-                      {cooperativesLoading
-                        ? 'Loading cooperatives…'
-                        : 'Select a cooperative'}
-                    </option>
+                  <DetailRow label="Requested cooperative">
+                    {app.requestedCooperative?.acronym
+                      ? `${app.requestedCooperative.acronym} — ${app.requestedCooperative.name}`
+                      : app.requestedCooperative?.name ?? 'Not specified'}
+                  </DetailRow>
+                </dl>
+              </section>
 
-                    {eligibleCooperatives.map((cooperative) => (
-                      <option
-                        key={cooperative.id}
-                        value={cooperative.id}
-                      >
-                        {cooperative.acronym
-                          ? `${cooperative.acronym} — ${cooperative.name}`
-                          : cooperative.name}
-                      </option>
-                    ))}
-                  </select>
-                </Field>
+              <section className="space-y-3">
+                <div>
+                  <h3 className="text-sm font-extrabold">
+                    Cooperative assignment
+                  </h3>
 
-                {selectedCooperative?.registeredBase && (
-                  <p className="c-muted text-xs font-medium">
-                    Registered base: {selectedCooperative.registeredBase}
+                  <p className="c-muted mt-1 text-xs font-medium">
+                    The driver's requested cooperative is a preference only.
+                    Select the cooperative that will officially be assigned
+                    to the driver's registered van upon approval.
                   </p>
-                )}
+                </div>
 
                 {cooperativesError && (
                   <Notice>{cooperativesError}</Notice>
                 )}
 
-                {!cooperativesLoading &&
-                  !cooperativesError &&
-                  !app.requestedMunicipalityId && (
-                    <Notice tone="warn">
-                      This application has no requested municipality.
-                      The administrator must resolve the application before approval.
-                    </Notice>
-                  )}
+                {cooperativesLoading ? (
+                  <div className="ui-soft flex items-center justify-center gap-2 rounded-xl p-4 text-sm font-semibold">
+                    <Spinner />
+                    Loading eligible cooperatives…
+                  </div>
+                ) : !app.requestedMunicipalityId ? (
+                  <Notice tone="warn">
+                    This driver has no requested municipality.
+                    The application cannot be approved until the municipality
+                    information is corrected.
+                  </Notice>
+                ) : eligibleCooperatives.length === 0 ? (
+                  <Notice tone="warn">
+                    No active cooperative currently serves{' '}
+                    {app.requestedMunicipality?.name ?? 'this municipality'}.
+                    Add or activate an eligible cooperative before approving
+                    this driver.
+                  </Notice>
+                ) : (
+                  <>
+                    <Field
+                      label="Select cooperative"
+                      required
+                      hint={`${eligibleCooperatives.length} active eligible ${
+                        eligibleCooperatives.length === 1
+                          ? 'cooperative'
+                          : 'cooperatives'
+                      } serve this municipality.`}
+                    >
+                      <select
+                        value={selectedCooperativeId}
+                        onChange={(event) =>
+                          setSelectedCooperativeId(event.target.value)
+                        }
+                        className="ui-input h-12 w-full rounded-xl px-3.5 font-medium"
+                      >
+                        <option value="">
+                          Choose a cooperative
+                        </option>
 
-                {!cooperativesLoading &&
-                  !cooperativesError &&
-                  app.requestedMunicipalityId &&
-                  eligibleCooperatives.length === 0 && (
-                    <Notice tone="warn">
-                      No active cooperative currently serves this municipality.
-                      Register or activate an eligible cooperative before approving this driver.
-                    </Notice>
-                  )}
-              </div>
+                        {eligibleCooperatives.map((cooperative) => (
+                          <option
+                            key={cooperative.id}
+                            value={cooperative.id}
+                          >
+                            {cooperative.acronym
+                              ? `${cooperative.acronym} — ${cooperative.name}`
+                              : cooperative.name}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+
+                    {selectedCooperative && (
+                      <div className="ui-soft rounded-2xl p-4">
+                        <div className="mb-3 flex items-start justify-between gap-3">
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold uppercase tracking-wide c-muted">
+                              Selected cooperative
+                            </p>
+
+                            <p className="mt-1 break-words text-base font-extrabold">
+                              {selectedCooperative.name}
+                            </p>
+
+                            {selectedCooperative.acronym && (
+                              <p className="c-primary text-sm font-bold">
+                                {selectedCooperative.acronym}
+                              </p>
+                            )}
+                          </div>
+
+                          <Chip tone="ok">Active</Chip>
+                        </div>
+
+                        <dl>
+                          <DetailRow label="Registered base">
+                            {selectedCooperative.registeredBase || 'Not provided'}
+                          </DetailRow>
+
+                          <DetailRow label="Municipalities served">
+                            <span className="font-semibold">
+                              {selectedCooperative.municipalities
+                                .map((municipality) => municipality.name)
+                                .join(', ')}
+                            </span>
+                          </DetailRow>
+                        </dl>
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+
+              <Notice tone="info">
+                Approval will assign the selected cooperative to this driver's
+                registered van and activate the driver's account. The backend
+                will verify the municipality coverage again before saving.
+              </Notice>
             </>
           ) : (
-            <>
-              <p className="c-muted text-sm font-medium">
-                <strong style={{ color: 'var(--text)' }}>
-                  {app.name}
-                </strong>
-                's application will be rejected and the van they registered
-                will be removed. A reason is optional.
+            <div className="space-y-4">
+              <Notice tone="warn">
+                You are about to reject this driver application.
+                The current rejection endpoint also removes the van registered
+                with this application. This action cannot be undone.
+              </Notice>
+
+              <p className="text-sm font-semibold">
+                Applicant: {app.name}
               </p>
 
-              <textarea
-                value={reason}
-                onChange={(event) => setReason(event.target.value)}
-                placeholder="Reason (optional)"
-                rows={4}
-                maxLength={300}
-                className="ui-input w-full rounded-xl px-3.5 py-3 font-medium"
-              />
-            </>
+              <Field
+                label="Rejection reason"
+                hint="Optional. The reason will be recorded with the application."
+              >
+                <textarea
+                  value={reason}
+                  onChange={(event) => setReason(event.target.value)}
+                  placeholder="Enter the reason for rejection"
+                  rows={4}
+                  maxLength={300}
+                  className="ui-input w-full rounded-xl px-3.5 py-3 font-medium"
+                />
+
+                <p className="c-muted mt-1 text-right text-xs">
+                  {reason.length}/300
+                </p>
+              </Field>
+            </div>
           )}
         </div>
       )}
@@ -1150,27 +1250,80 @@ function OverviewTab({ data, pendingCount, fleetCounts, onGo, onAddStaff }) {
   );
 }
 
-function ApplicationsTab({ drivers, loading, error, onOpen }) {
+function ApplicationsTab({
+  drivers,
+  loading,
+  error,
+  onOpen,
+  onRefresh,
+}) {
   return (
     <div className="space-y-4">
-      <PageTitle title="Driver approvals" subtitle={`${drivers.length} waiting for review`} />
+      <PageTitle
+        title="Driver approvals"
+        subtitle={`${drivers.length} waiting for review`}
+      >
+        <Btn
+          size="icon"
+          onClick={onRefresh}
+          disabled={loading}
+          aria-label="Refresh driver applications"
+        >
+          {loading ? <Spinner /> : <Icon name="refresh" />}
+        </Btn>
+      </PageTitle>
+
+      {error && (
+        <Notice>
+          {error}
+        </Notice>
+      )}
+
       <Card className="overflow-hidden">
-        {loading ? (
-          <p className="c-muted flex items-center justify-center gap-2 py-12 text-sm font-semibold"><Spinner /> Loading applications…</p>
-        ) : error ? (
-          <div className="p-4"><Notice>{error}</Notice></div>
+        {loading && drivers.length === 0 ? (
+          <p className="c-muted flex items-center justify-center gap-2 py-12 text-sm font-semibold">
+            <Spinner />
+            Loading applications…
+          </p>
         ) : drivers.length === 0 ? (
-          <EmptyState icon="check" title="All caught up">No applications are waiting for review.</EmptyState>
+          <EmptyState
+            icon="check"
+            title="All caught up"
+          >
+            No applications are waiting for review.
+          </EmptyState>
         ) : (
           <ul className="ui-divide">
-            {drivers.map((d) => (
-              <ListRow key={d.id} onClick={() => onOpen(d.id)} ariaLabel={`Review ${d.name}'s application`}
-                leading={d.licensePhotoUrl
-                  ? <img src={d.licensePhotoUrl} alt="" className="h-11 w-11 shrink-0 rounded-xl object-cover" />
-                  : <Avatar tone="warn">{initials(d.name)}</Avatar>}
-                title={d.name}
-                subtitle={`Van ${d.assignedVan?.plateNumber ?? '—'} · ${formatTimestamp(d.createdAt)}`}
-                trailing={<Chip tone="warn">Pending</Chip>} />
+            {drivers.map((driver) => (
+              <ListRow
+                key={driver.id}
+                onClick={() => onOpen(driver.id)}
+                ariaLabel={`Review ${driver.name}'s application`}
+                leading={
+                  driver.licensePhotoUrl ? (
+                    <img
+                      src={driver.licensePhotoUrl}
+                      alt=""
+                      className="h-11 w-11 shrink-0 rounded-xl object-cover"
+                    />
+                  ) : (
+                    <Avatar tone="warn">
+                      {initials(driver.name)}
+                    </Avatar>
+                  )
+                }
+                title={driver.name}
+                subtitle={[
+                  `Van ${driver.assignedVan?.plateNumber ?? '—'}`,
+                  driver.requestedMunicipality?.name ?? 'No municipality',
+                  formatTimestamp(driver.createdAt),
+                ].join(' · ')}
+                trailing={
+                  <Chip tone="warn">
+                    Pending
+                  </Chip>
+                }
+              />
             ))}
           </ul>
         )}
@@ -1389,19 +1542,47 @@ export default function AdminDashboard() {
 
   useEffect(() => {
     const ctrl = new AbortController();
-    (async () => {
+
+    async function loadPendingDrivers() {
       setPendingLoading(true);
       setPendingError('');
+
       try {
-        const { data: raw } = await apiClient.get('/admin/drivers/pending', { signal: ctrl.signal });
-        setPendingDrivers(Array.isArray(raw) ? raw : []);
+        const { data: raw } = await apiClient.get(
+          '/admin/drivers/pending',
+          {
+            signal: ctrl.signal,
+          }
+        );
+
+        // Accept either a direct array or a wrapped API response.
+        const rows = Array.isArray(raw)
+          ? raw
+          : Array.isArray(raw?.drivers)
+            ? raw.drivers
+            : Array.isArray(raw?.applications)
+              ? raw.applications
+              : [];
+
+        setPendingDrivers(rows);
       } catch (err) {
         if (isCanceled(err) || handleAuthFailure(err)) return;
-        setPendingError(describeApiError(err, 'Failed to load pending driver applications.'));
+
+        setPendingError(
+          describeApiError(
+            err,
+            'Failed to load pending driver applications.'
+          )
+        );
       } finally {
-        setPendingLoading(false);
+        if (!ctrl.signal.aborted) {
+          setPendingLoading(false);
+        }
       }
-    })();
+    }
+
+    loadPendingDrivers();
+
     return () => ctrl.abort();
   }, [reloadToken]);
 
@@ -1707,8 +1888,13 @@ export default function AdminDashboard() {
           <OverviewTab data={data} pendingCount={pendingDrivers.length} fleetCounts={fleetCounts} onGo={setTab} onAddStaff={openStaff} />
         )}
         {tab === 'applications' && (
-          <ApplicationsTab drivers={pendingDrivers} loading={pendingLoading} error={pendingError}
-            onOpen={(id) => { setAppError(''); setAppId(id); }} />
+          <ApplicationsTab
+            drivers={pendingDrivers}
+            loading={pendingLoading}
+            error={pendingError}
+            onRefresh={reload}
+            onOpen={(id) => { setAppError(''); setAppId(id); }}
+          />
         )}
         {tab === 'vans' && (
           <VansTab vans={filteredVans} totalCount={data.vans.length} search={vanSearch} onSearch={setVanSearch} onOpen={setVanId} />
