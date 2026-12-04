@@ -12,8 +12,6 @@ import { useNavigate } from 'react-router-dom';
 // For notched phones, index.html should use:
 //   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 
-const navigate = useNavigate();
-
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 const EMPTY_DATA = {
@@ -1112,6 +1110,7 @@ function AuditTab({ trail, onOpenEntry, onOpenFilters, onExport, exporting }) {
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export default function AdminDashboard() {
+  const navigate = useNavigate();
   const [theme, toggleTheme] = useTheme();
   const [tab, setTab] = useState('overview');
 
