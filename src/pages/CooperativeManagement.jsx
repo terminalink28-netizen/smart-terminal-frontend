@@ -1,698 +1,626 @@
-
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import apiClient from '../api/axios';
 
+// Cooperative management: add, edit (name, acronym, registered base, municipalities),
+// and activate / deactivate. Shares the dashboard's look and its saved theme.
+//
+// Route: /admin/cooperatives
+// Where the "Back" button goes:
+const DASHBOARD_PATH = '/admin';
+// Municipality list endpoints, tried in order until one works. Keep only the one
+// your API actually exposes.
+const MUNICIPALITY_ENDPOINTS = ['/admin/municipalities', '/municipalities'];
+
 const THEME_KEY = 'terminalink_admin_theme';
+const NAME_MAX = 150;
+const ACRONYM_MAX = 40;
+const BASE_MAX = 150;
+const EMPTY_FORM = { name: '', acronym: '', registeredBase: '', municipalityIds: [] };
 
-const EMPTY_FORM = {
-  name: '',
-  municipalityIds: [],
-};
+// ─── Theme (same tokens as AdminDashboard) ────────────────────────────────────
 
-const PAGE_CSS = `
+const THEME_CSS = `
 @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
-
-.coop-root {
-  --bg:#F2F4F7;--surface:#FFFFFF;--surface-2:#F6F8FA;
-  --text:#0B1220;--muted:#475467;--line:#E4E7EC;
-  --primary:#00873D;--primary-bg:#E3F5EA;
-  --ok:#067647;--ok-bg:#E3F5EA;
-  --warn:#B54708;--warn-bg:#FFF1DB;
-  --bad:#B42318;--bad-bg:#FEE9E7;
-  --info:#175CD3;--info-bg:#E6EEFD;
+.ui-root{
+  --bg:#F2F4F7;--surface:#FFFFFF;--surface-2:#F6F8FA;--text:#0B1220;--muted:#475467;--line:#E4E7EC;
+  --primary:#00873D;--on-primary:#FFFFFF;--primary-bg:#E3F5EA;
+  --ok:#067647;--ok-bg:#E3F5EA;--warn:#B54708;--warn-bg:#FFF1DB;--bad:#B42318;--bad-bg:#FEE9E7;
+  --info:#175CD3;--info-bg:#E6EEFD;--neutral-bg:#EAECF0;
   --shadow:0 1px 2px rgba(16,24,40,.06),0 4px 14px rgba(16,24,40,.08);
-  min-height:100vh;min-height:100dvh;
-  background:var(--bg);color:var(--text);
-  font-family:'Plus Jakarta Sans',Inter,system-ui,sans-serif;
-  -webkit-font-smoothing:antialiased;
-  -webkit-tap-highlight-color:transparent;
+  --scrim:rgba(11,18,32,.5);
+  font-family:'Plus Jakarta Sans',Inter,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+  background:var(--bg);color:var(--text);color-scheme:light;
+  min-height:100vh;min-height:100dvh;-webkit-tap-highlight-color:transparent;-webkit-font-smoothing:antialiased;
 }
-.coop-root[data-theme="dark"] {
-  --bg:#0B0F14;--surface:#151B23;--surface-2:#1B232D;
-  --text:#F4F6F8;--muted:#A9B3C1;--line:#2A3441;
-  --primary:#3DD879;--primary-bg:#11301E;
-  --ok:#5EE09A;--ok-bg:#11301E;
-  --warn:#FDB35C;--warn-bg:#3A2610;
-  --bad:#FF8F85;--bad-bg:#3D1613;
-  --info:#8DB8FF;--info-bg:#14264A;
-  --shadow:0 1px 2px rgba(0,0,0,.4),0 4px 14px rgba(0,0,0,.35);
-  color-scheme:dark;
+.ui-root[data-theme="dark"]{
+  --bg:#0B0F14;--surface:#151B23;--surface-2:#1B232D;--text:#F4F6F8;--muted:#A9B3C1;--line:#2A3441;
+  --primary:#3DD879;--on-primary:#04210F;--primary-bg:#11301E;
+  --ok:#5EE09A;--ok-bg:#11301E;--warn:#FDB35C;--warn-bg:#3A2610;--bad:#FF8F85;--bad-bg:#3D1613;
+  --info:#8DB8FF;--info-bg:#14264A;--neutral-bg:#222B37;
+  --shadow:0 1px 2px rgba(0,0,0,.4),0 4px 14px rgba(0,0,0,.35);--scrim:rgba(0,0,0,.65);color-scheme:dark;
 }
-.coop-card {background:var(--surface);box-shadow:var(--shadow)}
-.coop-muted {color:var(--muted)}
-.coop-input {
-  width:100%;min-height:48px;padding:0 13px;
-  background:var(--surface);color:var(--text);
-  border:1.5px solid var(--line);border-radius:12px;
-  font:inherit;font-size:16px;
+.ui-root *:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.num{font-variant-numeric:tabular-nums;font-weight:800;letter-spacing:-.02em}
+.ui-card{background:var(--surface);box-shadow:var(--shadow)}
+.ui-soft{background:var(--surface-2)}
+.ui-line{border-color:var(--line)}
+.ui-divide>*+*{border-top:1px solid var(--line)}
+.c-muted{color:var(--muted)}.c-bad{color:var(--bad)}.c-primary{color:var(--primary)}
+.chip-ok{background:var(--ok-bg);color:var(--ok)}.chip-warn{background:var(--warn-bg);color:var(--warn)}
+.chip-bad{background:var(--bad-bg);color:var(--bad)}.chip-info{background:var(--info-bg);color:var(--info)}
+.chip-muted{background:var(--neutral-bg);color:var(--muted)}.chip-primary{background:var(--primary-bg);color:var(--primary)}
+.ui-btn{border:1.5px solid transparent;transition:background .15s,filter .15s,transform .1s;touch-action:manipulation}
+.ui-btn:active:not(:disabled){transform:scale(.98)}
+.ui-btn:disabled{opacity:.5;cursor:not-allowed}
+.b-default{background:var(--surface);color:var(--text);border-color:var(--line)}
+.b-primary{background:var(--primary);color:var(--on-primary)}
+.b-danger{background:var(--bad-bg);color:var(--bad)}
+.b-ghost{background:transparent;color:var(--text)}
+@media (hover:hover){
+  .b-default:hover:not(:disabled),.b-ghost:hover:not(:disabled){background:var(--surface-2)}
+  .b-primary:hover:not(:disabled){filter:brightness(.92)}
 }
-.coop-input:focus {
-  outline:none;border-color:var(--primary);
-  box-shadow:0 0 0 3px var(--primary-bg);
-}
-.coop-button {
-  min-height:42px;padding:0 15px;border-radius:12px;
-  border:1.5px solid var(--line);background:var(--surface);
-  color:var(--text);font-size:13px;font-weight:800;
-  display:inline-flex;align-items:center;justify-content:center;gap:8px;
-}
-.coop-button:disabled {opacity:.55;cursor:not-allowed}
-.coop-primary {background:var(--primary);color:#fff;border-color:var(--primary)}
-.coop-danger {background:var(--bad-bg);color:var(--bad);border-color:transparent}
-.coop-chip {
-  display:inline-flex;align-items:center;border-radius:999px;
-  padding:5px 10px;font-size:11px;font-weight:800;
-}
-.coop-root *:focus-visible {outline:2px solid var(--primary);outline-offset:2px}
+.ui-input{font-size:16px;background:var(--surface);color:var(--text);border:1.5px solid var(--line)}
+.ui-input::placeholder{color:var(--muted);opacity:.85}
+.ui-input:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px var(--primary-bg)}
+.ui-input.invalid{border-color:var(--bad)}
+.ui-header{background:var(--surface);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
+.ui-main{padding-left:max(1rem,env(safe-area-inset-left));padding-right:max(1rem,env(safe-area-inset-right))}
+.ui-toast{background:var(--text);color:var(--surface);box-shadow:var(--shadow)}
+.muni{border:1.5px solid var(--line);background:var(--surface);color:var(--text);transition:background .12s,border-color .12s}
+.muni[aria-pressed="true"]{background:var(--primary-bg);border-color:var(--primary);color:var(--primary)}
+@keyframes sheet-up{from{transform:translateY(100%)}to{transform:none}}
+@keyframes pop-in{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:none}}
+.sheet-panel{background:var(--surface);max-height:92dvh;animation:sheet-up .26s cubic-bezier(.2,.8,.2,1);box-shadow:0 -10px 40px rgba(16,24,40,.22)}
+@media (min-width:768px){.sheet-panel{max-height:88dvh;animation:pop-in .18s ease-out}}
+@media (prefers-reduced-motion:reduce){.sheet-panel{animation:none}.ui-btn{transition:none}}
 `;
 
-function getApiError(err, fallback) {
-  if (err?.code === 'ECONNABORTED') {
-    return 'The request timed out. Check your connection and try again.';
-  }
+const ICONS = {
+  back:    'M15 6l-6 6 6 6',
+  refresh: 'M20 11a8 8 0 00-14.9-3M4 5v4h4M4 13a8 8 0 0014.9 3M20 19v-4h-4',
+  plus:    'M12 5v14M5 12h14',
+  edit:    'M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4',
+  x:       'M6 6l12 12M18 6L6 18',
+  check:   'M5 13l4 4L19 7',
+  alert:   'M12 9v4M12 17h.01M10.3 4l-8 14a2 2 0 001.7 3h16a2 2 0 001.7-3l-8-14a2 2 0 00-3.4 0z',
+  pin:     'M12 21s7-6.2 7-11a7 7 0 10-14 0c0 4.8 7 11 7 11zM12 12a2.5 2.5 0 100-5 2.5 2.5 0 000 5z',
+};
 
-  if (Array.isArray(err?.response?.data?.errors)) {
-    return err.response.data.errors
-      .map((item) => item.msg || item.message)
-      .join(', ');
-  }
-
-  return err?.response?.data?.error
-    ?? err?.response?.data?.message
-    ?? err?.message
-    ?? fallback;
+function Icon({ name, className = 'h-5 w-5' }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
+      strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d={ICONS[name]} />
+    </svg>
+  );
 }
 
-function handleAuthFailure(err) {
-  const status = err?.response?.status;
+// ─── Helpers ──────────────────────────────────────────────────────────────────
 
-  if (status === 401 || status === 403) {
-    localStorage.removeItem('token');
+function describeApiError(err, fallback) {
+  if (err?.code === 'ECONNABORTED') return 'The request timed out. Check your connection and try again.';
+  if (err?.response) {
+    if (Array.isArray(err.response.data?.errors)) return err.response.data.errors.map((e) => e.msg || e.message).join(', ');
+    return err.response.data?.error ?? err.response.data?.message ?? fallback;
+  }
+  if (err?.request) return 'Network error. Could not reach the server.';
+  return err?.message ?? fallback;
+}
+
+const isCanceled = (err) => err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED';
+
+function handleAuthFailure(err) {
+  if (err?.response?.status === 401 || err?.response?.status === 403) {
     localStorage.removeItem('user');
     window.location.replace('/login');
     return true;
   }
-
   return false;
 }
 
-function normalizeCooperative(item) {
-  const links = Array.isArray(item?.municipalities)
-    ? item.municipalities
-    : [];
-
-  const municipalityRows = links.map((link) => {
-    const municipality = link?.municipality ?? link;
-
-    return {
-      id: municipality?.id ?? link?.municipalityId ?? null,
-      name: municipality?.name ?? link?.municipalityName ?? '',
-    };
-  }).filter((item) => item.id || item.name);
-
-  const municipalityIds = Array.isArray(item?.municipalityIds)
-    ? item.municipalityIds
-    : municipalityRows.map((item) => item.id).filter(Boolean);
-
-  return {
-    ...item,
-    municipalityIds,
-    municipalities: municipalityRows,
-    isActive: item?.isActive !== false,
-  };
+function readTheme() {
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch { /* ignore */ }
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
-export default function CooperativeManagement() {
-  const navigate = useNavigate();
+function validateForm(form) {
+  const errors = {};
+  const name = form.name.trim();
+  if (name.length < 2) errors.name = 'Cooperative name must be at least 2 characters.';
+  else if (name.length > NAME_MAX) errors.name = `Name must be ${NAME_MAX} characters or fewer.`;
+  if (form.acronym.trim().length > ACRONYM_MAX) errors.acronym = `Acronym must be ${ACRONYM_MAX} characters or fewer.`;
+  if (form.registeredBase.trim().length > BASE_MAX) errors.registeredBase = `Registered base must be ${BASE_MAX} characters or fewer.`;
+  if (form.municipalityIds.length === 0) errors.municipalityIds = 'Select at least one municipality.';
+  return errors;
+}
 
-  const [theme, setTheme] = useState(() => {
-    try {
-      const saved = localStorage.getItem(THEME_KEY);
-      return saved === 'dark' ? 'dark' : 'light';
-    } catch {
-      return 'light';
-    }
-  });
+const toPayload = (form) => ({
+  name: form.name.trim(),
+  acronym: form.acronym.trim(),
+  registeredBase: form.registeredBase.trim(),
+  municipalityIds: form.municipalityIds,
+});
 
-  const [cooperatives, setCooperatives] = useState([]);
-  const [municipalities, setMunicipalities] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [pageError, setPageError] = useState('');
-  const [reloadToken, setReloadToken] = useState(0);
+// ─── Primitives ───────────────────────────────────────────────────────────────
 
-  const [form, setForm] = useState(EMPTY_FORM);
-  const [editingId, setEditingId] = useState(null);
-  const [saving, setSaving] = useState(false);
-  const [formError, setFormError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [search, setSearch] = useState('');
-  const [changingId, setChangingId] = useState(null);
+const BTN_SIZES = {
+  md: 'h-11 px-4 sm:h-10',
+  sm: 'h-10 px-3 text-xs sm:h-9',
+  lg: 'h-12 px-5 text-base',
+  icon: 'h-11 w-11 sm:h-10 sm:w-10',
+};
+const BTN_VARIANTS = { default: 'b-default', primary: 'b-primary', danger: 'b-danger', ghost: 'b-ghost' };
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(THEME_KEY, theme);
-    } catch {
-      // Theme preference is optional.
-    }
-  }, [theme]);
-
-  const loadData = useCallback(async (signal) => {
-    const [cooperativeResponse, optionsResponse] = await Promise.all([
-      apiClient.get('/admin/cooperatives', { signal }),
-      apiClient.get('/drivers/registration-options', { signal }),
-    ]);
-
-    const cooperativeData = cooperativeResponse.data;
-    const optionsData = optionsResponse.data;
-
-    const cooperativeRows = Array.isArray(cooperativeData?.cooperatives)
-      ? cooperativeData.cooperatives
-      : Array.isArray(cooperativeData)
-        ? cooperativeData
-        : [];
-
-    const municipalityRows = Array.isArray(optionsData?.municipalities)
-      ? optionsData.municipalities
-      : [];
-
-    setCooperatives(cooperativeRows.map(normalizeCooperative));
-    setMunicipalities(municipalityRows);
-  }, []);
-
-  useEffect(() => {
-    const controller = new AbortController();
-
-    async function run() {
-      setLoading(true);
-      setPageError('');
-
-      try {
-        await loadData(controller.signal);
-      } catch (err) {
-        if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') {
-          return;
-        }
-
-        if (handleAuthFailure(err)) return;
-
-        setPageError(getApiError(
-          err,
-          'Could not load cooperative information. Please try again.',
-        ));
-      } finally {
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
-      }
-    }
-
-    run();
-    return () => controller.abort();
-  }, [loadData, reloadToken]);
-
-  const municipalityMap = useMemo(
-    () => new Map(municipalities.map((item) => [item.id, item.name])),
-    [municipalities],
+function Btn({ variant = 'default', size = 'md', className = '', type = 'button', children, ...rest }) {
+  return (
+    <button type={type}
+      className={`ui-btn inline-flex items-center justify-center gap-2 rounded-xl text-sm font-bold ${BTN_SIZES[size]} ${BTN_VARIANTS[variant]} ${className}`}
+      {...rest}>{children}</button>
   );
+}
 
-  const filteredCooperatives = useMemo(() => {
-    const query = search.trim().toLowerCase();
+function Card({ className = '', children, ...rest }) {
+  return <section className={`ui-card rounded-2xl ${className}`} {...rest}>{children}</section>;
+}
 
-    if (!query) return cooperatives;
+function Chip({ tone = 'muted', children }) {
+  return <span className={`chip-${tone} inline-flex items-center whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-bold`}>{children}</span>;
+}
 
-    return cooperatives.filter((cooperative) => {
-      const names = cooperative.municipalityIds
-        .map((id) => municipalityMap.get(id))
-        .filter(Boolean);
+function Spinner({ className = 'h-4 w-4' }) {
+  return <span className={`inline-block animate-spin rounded-full border-2 border-current border-t-transparent ${className}`} role="status" aria-label="Loading" />;
+}
 
-      const searchable = [
-        cooperative.name,
-        ...names,
-        cooperative.isActive ? 'active' : 'inactive',
-      ].join(' ').toLowerCase();
+function Notice({ tone = 'bad', children }) {
+  return (
+    <div role={tone === 'bad' ? 'alert' : undefined} className={`chip-${tone} flex items-start gap-2 rounded-xl px-3 py-2.5 text-sm font-semibold`}>
+      <Icon name="alert" className="mt-0.5 h-4 w-4 shrink-0" />
+      <div className="min-w-0 flex-1 break-words">{children}</div>
+    </div>
+  );
+}
 
-      return searchable.includes(query);
+function Field({ label, htmlFor, required, error, hint, children }) {
+  return (
+    <div>
+      <label htmlFor={htmlFor} className="mb-1.5 block text-sm font-bold">
+        {label}{required && <span className="c-bad ml-0.5" aria-hidden="true">*</span>}
+      </label>
+      {children}
+      {hint && !error && <p className="c-muted mt-1.5 text-xs font-medium">{hint}</p>}
+      {error && <p role="alert" className="c-bad mt-1.5 text-xs font-semibold">{error}</p>}
+    </div>
+  );
+}
+
+function MunicipalityPicker({ municipalities, selected, onToggle, loading, error, invalidMessage }) {
+  if (loading) {
+    return <p className="c-muted flex items-center gap-2 text-sm font-semibold"><Spinner /> Loading municipalities…</p>;
+  }
+  if (error) return <Notice>{error}</Notice>;
+  return (
+    <div>
+      <div className="flex flex-wrap gap-2">
+        {municipalities.map((m) => {
+          const on = selected.includes(m.id);
+          return (
+            <button key={m.id} type="button" aria-pressed={on} onClick={() => onToggle(m.id)}
+              className="muni inline-flex h-10 items-center gap-1.5 rounded-full px-3.5 text-sm font-bold">
+              {on && <Icon name="check" className="h-4 w-4" />}{m.name}
+            </button>
+          );
+        })}
+      </div>
+      {invalidMessage && <p role="alert" className="c-bad mt-1.5 text-xs font-semibold">{invalidMessage}</p>}
+    </div>
+  );
+}
+
+// Shared fields for the add form and the edit sheet.
+function CooperativeFields({ idPrefix, form, errors, onChange, onToggleMunicipality, municipalities, munisLoading, munisError }) {
+  return (
+    <div className="space-y-4">
+      <Field label="Cooperative name" htmlFor={`${idPrefix}-name`} required error={errors.name}>
+        <input id={`${idPrefix}-name`} value={form.name} maxLength={NAME_MAX}
+          onChange={(e) => onChange('name', e.target.value)} placeholder="e.g. Caramoran–Pandan Transport Service Cooperative"
+          className={`ui-input h-12 w-full rounded-xl px-3.5 font-medium ${errors.name ? 'invalid' : ''}`} />
+      </Field>
+
+      <Field label="Acronym" htmlFor={`${idPrefix}-acronym`} error={errors.acronym}
+        hint="Short name shown to admins, e.g. CAPATRASCO. Optional.">
+        <input id={`${idPrefix}-acronym`} value={form.acronym} maxLength={ACRONYM_MAX}
+          onChange={(e) => onChange('acronym', e.target.value)} placeholder="e.g. CAPATRASCO" autoCapitalize="characters"
+          className={`ui-input h-12 w-full rounded-xl px-3.5 font-medium ${errors.acronym ? 'invalid' : ''}`} />
+      </Field>
+
+      <Field label="Registered base" htmlFor={`${idPrefix}-base`} error={errors.registeredBase}
+        hint="Barangay and municipality where the cooperative is registered. Optional.">
+        <input id={`${idPrefix}-base`} value={form.registeredBase} maxLength={BASE_MAX}
+          onChange={(e) => onChange('registeredBase', e.target.value)} placeholder="e.g. Brgy. Datag East, Caramoran"
+          className={`ui-input h-12 w-full rounded-xl px-3.5 font-medium ${errors.registeredBase ? 'invalid' : ''}`} />
+      </Field>
+
+      <div>
+        <div className="mb-1.5 flex items-baseline justify-between gap-2">
+          <span className="text-sm font-bold">Municipalities served<span className="c-bad ml-0.5" aria-hidden="true">*</span></span>
+          <span className="c-muted text-xs font-semibold"><span className="num">{form.municipalityIds.length}</span> selected</span>
+        </div>
+        <MunicipalityPicker municipalities={municipalities} selected={form.municipalityIds} onToggle={onToggleMunicipality}
+          loading={munisLoading} error={munisError} invalidMessage={errors.municipalityIds} />
+      </div>
+    </div>
+  );
+}
+
+function EditSheet({ cooperative, onClose, onSave, saving, serverError, municipalities, munisLoading, munisError }) {
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [errors, setErrors] = useState({});
+
+  useEffect(() => {
+    if (!cooperative) return;
+    setForm({
+      name: cooperative.name ?? '',
+      acronym: cooperative.acronym ?? '',
+      registeredBase: cooperative.registeredBase ?? '',
+      municipalityIds: (cooperative.municipalities ?? []).map((m) => m.id),
     });
-  }, [cooperatives, municipalityMap, search]);
+    setErrors({});
+  }, [cooperative]);
 
-  const resetForm = useCallback(() => {
-    setForm(EMPTY_FORM);
-    setEditingId(null);
-    setFormError('');
-  }, []);
+  useEffect(() => {
+    if (!cooperative) return undefined;
+    const onKey = (e) => { if (e.key === 'Escape' && !saving) onClose(); };
+    document.addEventListener('keydown', onKey);
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => { document.removeEventListener('keydown', onKey); document.body.style.overflow = prev; };
+  }, [cooperative, saving, onClose]);
 
-  const handleMunicipalityChange = (municipalityId, checked) => {
-    setForm((previous) => ({
-      ...previous,
-      municipalityIds: checked
-        ? [...previous.municipalityIds, municipalityId]
-        : previous.municipalityIds.filter((id) => id !== municipalityId),
+  if (!cooperative) return null;
+
+  const change = (key, value) => {
+    setForm((p) => ({ ...p, [key]: value }));
+    setErrors((p) => ({ ...p, [key]: '' }));
+  };
+  const toggle = (id) => {
+    setForm((p) => ({
+      ...p,
+      municipalityIds: p.municipalityIds.includes(id) ? p.municipalityIds.filter((x) => x !== id) : [...p.municipalityIds, id],
     }));
-    setFormError('');
+    setErrors((p) => ({ ...p, municipalityIds: '' }));
+  };
+  const submit = () => {
+    const found = validateForm(form);
+    if (Object.keys(found).length) { setErrors(found); return; }
+    onSave(cooperative.id, toPayload(form));
   };
 
-  const handleSubmit = async (event) => {
-    event.preventDefault();
+  return (
+    <div role="dialog" aria-modal="true" aria-label="Edit cooperative"
+      className="fixed inset-0 z-50 flex items-end justify-center md:items-center md:p-4" style={{ background: 'var(--scrim)' }}
+      onMouseDown={(e) => { if (e.target === e.currentTarget && !saving) onClose(); }}>
+      <div className="sheet-panel flex w-full min-w-0 flex-col rounded-t-2xl md:max-w-xl md:rounded-2xl">
+        <div className="flex items-start justify-between gap-3 px-4 pb-3 pt-4 md:px-5">
+          <div className="min-w-0">
+            <h2 className="truncate text-xl font-extrabold tracking-tight">Edit cooperative</h2>
+            <p className="c-muted truncate text-sm font-medium">{cooperative.acronym || cooperative.name}</p>
+          </div>
+          <Btn variant="ghost" size="icon" onClick={onClose} disabled={saving} aria-label="Close" className="-mr-2 shrink-0"><Icon name="x" /></Btn>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 md:px-5">
+          <div className="space-y-4">
+            {serverError && <Notice>{serverError}</Notice>}
+            <CooperativeFields idPrefix="edit" form={form} errors={errors} onChange={change} onToggleMunicipality={toggle}
+              municipalities={municipalities} munisLoading={munisLoading} munisError={munisError} />
+          </div>
+        </div>
+        <div className="ui-line grid grid-cols-2 gap-3 border-t px-4 pt-3 md:px-5"
+          style={{ paddingBottom: 'calc(.75rem + env(safe-area-inset-bottom))' }}>
+          <Btn size="lg" onClick={onClose} disabled={saving}>Cancel</Btn>
+          <Btn variant="primary" size="lg" onClick={submit} disabled={saving}>
+            {saving ? <><Spinner /> Saving…</> : 'Save changes'}
+          </Btn>
+        </div>
+      </div>
+    </div>
+  );
+}
 
-    const name = form.name.trim();
-    const municipalityIds = [...new Set(form.municipalityIds)];
+// ─── Page ─────────────────────────────────────────────────────────────────────
 
-    if (name.length < 2) {
-      setFormError('Enter a cooperative name with at least 2 characters.');
-      return;
-    }
+export default function CooperativesPage() {
+  const navigate = useNavigate();
+  const [theme] = useState(readTheme);
 
-    if (name.length > 100) {
-      setFormError('The cooperative name must be 100 characters or fewer.');
-      return;
-    }
+  const [cooperatives, setCooperatives] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [reloadToken, setReloadToken] = useState(0);
 
-    if (municipalityIds.length === 0) {
-      setFormError('Select at least one municipality served by this cooperative.');
-      return;
-    }
+  const [municipalities, setMunicipalities] = useState([]);
+  const [munisLoading, setMunisLoading] = useState(true);
+  const [munisError, setMunisError] = useState('');
 
-    setSaving(true);
-    setFormError('');
-    setNotice('');
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [formErrors, setFormErrors] = useState({});
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState('');
 
-    const payload = { name, municipalityIds };
+  const [editingId, setEditingId] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  const [togglingId, setTogglingId] = useState(null);
 
-    try {
-      if (editingId) {
-        await apiClient.patch(`/admin/cooperatives/${editingId}`, payload);
-        setNotice(`${name} was updated successfully.`);
-      } else {
-        await apiClient.post('/admin/cooperatives', payload);
-        setNotice(`${name} was created successfully.`);
+  const [toast, setToast] = useState(null);
+  const toastTimer = useRef(null);
+  const showToast = useCallback((type, message) => {
+    clearTimeout(toastTimer.current);
+    setToast({ type, message });
+    toastTimer.current = setTimeout(() => setToast(null), 4500);
+  }, []);
+  useEffect(() => () => clearTimeout(toastTimer.current), []);
+
+  const reload = useCallback(() => setReloadToken((n) => n + 1), []);
+
+  // ── Data ──
+  useEffect(() => {
+    const ctrl = new AbortController();
+    (async () => {
+      setLoading(true);
+      setLoadError('');
+      try {
+        const { data } = await apiClient.get('/admin/cooperatives', { signal: ctrl.signal });
+        const rows = Array.isArray(data?.cooperatives) ? data.cooperatives : Array.isArray(data) ? data : [];
+        setCooperatives(rows);
+      } catch (err) {
+        if (isCanceled(err) || handleAuthFailure(err)) return;
+        setLoadError(describeApiError(err, 'Failed to load cooperatives.'));
+      } finally {
+        if (!ctrl.signal.aborted) setLoading(false);
       }
+    })();
+    return () => ctrl.abort();
+  }, [reloadToken]);
 
-      resetForm();
-      setReloadToken((value) => value + 1);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    (async () => {
+      setMunisLoading(true);
+      setMunisError('');
+      let lastError = null;
+      for (const endpoint of MUNICIPALITY_ENDPOINTS) {
+        try {
+          const { data } = await apiClient.get(endpoint, { signal: ctrl.signal });
+          const rows = Array.isArray(data?.municipalities) ? data.municipalities : Array.isArray(data) ? data : null;
+          if (rows) {
+            setMunicipalities([...rows].sort((a, b) => String(a.name).localeCompare(String(b.name))));
+            setMunisLoading(false);
+            return;
+          }
+        } catch (err) {
+          if (isCanceled(err) || handleAuthFailure(err)) return;
+          lastError = err;
+        }
+      }
+      setMunisError(describeApiError(lastError, 'Failed to load municipalities.'));
+      setMunisLoading(false);
+    })();
+    return () => ctrl.abort();
+  }, []);
+
+  // ── Add form ──
+  const changeForm = useCallback((key, value) => {
+    setForm((p) => ({ ...p, [key]: value }));
+    setFormErrors((p) => ({ ...p, [key]: '' }));
+    setCreateError('');
+  }, []);
+
+  const toggleFormMunicipality = useCallback((id) => {
+    setForm((p) => ({
+      ...p,
+      municipalityIds: p.municipalityIds.includes(id) ? p.municipalityIds.filter((x) => x !== id) : [...p.municipalityIds, id],
+    }));
+    setFormErrors((p) => ({ ...p, municipalityIds: '' }));
+    setCreateError('');
+  }, []);
+
+  const handleCreate = async (event) => {
+    event.preventDefault();
+    const found = validateForm(form);
+    if (Object.keys(found).length) { setFormErrors(found); return; }
+
+    setCreating(true);
+    setCreateError('');
+    try {
+      const { data } = await apiClient.post('/admin/cooperatives', toPayload(form));
+      const created = data?.cooperative;
+      showToast('success', data?.message ?? 'Cooperative created.');
+      setForm(EMPTY_FORM);
+      setFormErrors({});
+      if (created) {
+        setCooperatives((prev) => [...prev, created].sort((a, b) => String(a.name).localeCompare(String(b.name))));
+      } else {
+        reload();
+      }
     } catch (err) {
       if (handleAuthFailure(err)) return;
+      setCreateError(describeApiError(err, 'Failed to create the cooperative.'));
+    } finally {
+      setCreating(false);
+    }
+  };
 
-      setFormError(getApiError(
-        err,
-        'Could not save this cooperative. Check the details and try again.',
-      ));
+  // ── Edit / toggle ──
+  const replaceCooperative = useCallback((updated) => {
+    setCooperatives((prev) =>
+      prev.map((c) => (c.id === updated.id ? updated : c)).sort((a, b) => String(a.name).localeCompare(String(b.name))));
+  }, []);
+
+  const openEdit = useCallback((id) => { setSaveError(''); setEditingId(id); }, []);
+  const closeEdit = useCallback(() => { if (!saving) { setEditingId(null); setSaveError(''); } }, [saving]);
+
+  const handleSave = useCallback(async (id, payload) => {
+    setSaving(true);
+    setSaveError('');
+    try {
+      const { data } = await apiClient.patch(`/admin/cooperatives/${id}`, payload);
+      if (data?.cooperative) replaceCooperative(data.cooperative); else reload();
+      showToast('success', data?.message ?? 'Cooperative updated.');
+      setEditingId(null);
+    } catch (err) {
+      if (handleAuthFailure(err)) return;
+      setSaveError(describeApiError(err, 'Failed to update the cooperative.'));
     } finally {
       setSaving(false);
     }
-  };
+  }, [replaceCooperative, reload, showToast]);
 
-  const startEditing = (cooperative) => {
-    setEditingId(cooperative.id);
-    setForm({
-      name: cooperative.name ?? '',
-      municipalityIds: [...cooperative.municipalityIds],
-    });
-    setFormError('');
-    setNotice('');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
-
-  const handleToggleActive = async (cooperative) => {
-    setChangingId(cooperative.id);
-    setNotice('');
-    setPageError('');
-
+  const handleToggleActive = useCallback(async (cooperative) => {
+    if (togglingId !== null) return;
+    setTogglingId(cooperative.id);
     try {
-      await apiClient.patch(`/admin/cooperatives/${cooperative.id}`, {
-        isActive: !cooperative.isActive,
-      });
-
-      setNotice(
-        `${cooperative.name} was ${cooperative.isActive ? 'deactivated' : 'activated'}.`,
-      );
-      setReloadToken((value) => value + 1);
+      const { data } = await apiClient.patch(`/admin/cooperatives/${cooperative.id}`, { isActive: !cooperative.isActive });
+      if (data?.cooperative) replaceCooperative(data.cooperative); else reload();
+      showToast('success', `${cooperative.acronym || cooperative.name} was ${cooperative.isActive ? 'deactivated' : 'activated'}.`);
     } catch (err) {
       if (handleAuthFailure(err)) return;
-
-      setPageError(getApiError(
-        err,
-        'Could not change the cooperative status.',
-      ));
+      showToast('error', describeApiError(err, 'Could not change the cooperative status.'));
     } finally {
-      setChangingId(null);
+      setTogglingId(null);
     }
-  };
+  }, [togglingId, replaceCooperative, reload, showToast]);
 
-  const activeCount = cooperatives.filter((item) => item.isActive).length;
+  // ── Derived ──
+  const activeCount = useMemo(() => cooperatives.filter((c) => c.isActive !== false).length, [cooperatives]);
+  const editing = cooperatives.find((c) => c.id === editingId) ?? null;
 
+  // ── Render ──
   return (
-    <div className="coop-root" data-theme={theme}>
-      <style>{PAGE_CSS}</style>
+    <div className="ui-root" data-theme={theme}>
+      <style>{THEME_CSS}</style>
 
-      <header
-        className="sticky top-0 z-20 border-b"
-        style={{
-          background: 'var(--surface)',
-          borderColor: 'var(--line)',
-        }}
-      >
-        <div className="mx-auto flex h-16 max-w-6xl items-center gap-3 px-4">
-          <div
-            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl"
-            style={{ background: 'var(--primary)', color: '#fff' }}
-          >
-            <span className="text-lg font-extrabold">T</span>
-          </div>
-
+      <header className="ui-header sticky top-0 z-30">
+        <div className="ui-main mx-auto flex h-14 max-w-5xl items-center gap-3 md:h-16">
+          <Btn variant="ghost" size="icon" onClick={() => navigate(DASHBOARD_PATH)} aria-label="Back to dashboard" className="-ml-2">
+            <Icon name="back" />
+          </Btn>
           <div className="min-w-0 flex-1">
-            <p className="truncate font-extrabold">Terminalink</p>
-            <p className="coop-muted text-xs font-semibold">
-              Cooperative management
-            </p>
+            <p className="truncate text-base font-extrabold leading-tight tracking-tight">Cooperatives</p>
+            <p className="c-muted text-xs font-semibold leading-tight">Terminalink command center</p>
           </div>
-
-          <button
-            type="button"
-            className="coop-button"
-            onClick={() => setTheme((value) => value === 'dark' ? 'light' : 'dark')}
-            aria-label="Toggle theme"
-          >
-            {theme === 'dark' ? 'Light' : 'Dark'}
-          </button>
-
-          <button
-            type="button"
-            className="coop-button"
-            onClick={() => navigate('/admin')}
-          >
-            Dashboard
-          </button>
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl space-y-5 px-4 py-6 pb-12">
+      <main className="ui-main mx-auto max-w-5xl space-y-4 pb-16 pt-5">
         <div>
-          <h1 className="text-2xl font-extrabold tracking-tight">
-            Cooperatives
-          </h1>
-          <p className="coop-muted mt-1 text-sm font-medium">
-            Register transport cooperatives and select the municipalities they serve.
-          </p>
+          <h1 className="text-2xl font-extrabold tracking-tight">Cooperatives</h1>
+          <p className="c-muted text-sm font-medium">Register transport cooperatives and select the municipalities they serve.</p>
         </div>
 
-        {notice && (
-          <div
-            role="status"
-            className="rounded-xl px-4 py-3 text-sm font-bold"
-            style={{ background: 'var(--ok-bg)', color: 'var(--ok)' }}
-          >
-            {notice}
-          </div>
-        )}
+        <Card className="p-4 md:p-5">
+          <h2 className="text-lg font-extrabold">Add cooperative</h2>
+          <p className="c-muted mb-4 text-sm font-medium">A cooperative may serve more than one municipality.</p>
+          <form onSubmit={handleCreate} noValidate className="space-y-4">
+            {createError && <Notice>{createError}</Notice>}
+            <CooperativeFields idPrefix="add" form={form} errors={formErrors} onChange={changeForm}
+              onToggleMunicipality={toggleFormMunicipality} municipalities={municipalities}
+              munisLoading={munisLoading} munisError={munisError} />
+            <Btn type="submit" variant="primary" size="lg" className="w-full sm:w-auto" disabled={creating || munisLoading}>
+              {creating ? <><Spinner /> Creating…</> : <><Icon name="plus" /> Create cooperative</>}
+            </Btn>
+          </form>
+        </Card>
 
-        {pageError && (
-          <div
-            role="alert"
-            className="rounded-xl px-4 py-3 text-sm font-bold"
-            style={{ background: 'var(--bad-bg)', color: 'var(--bad)' }}
-          >
-            {pageError}
-          </div>
-        )}
-
-        <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
-          <section className="coop-card rounded-2xl p-4 sm:p-5">
-            <div className="mb-4 flex items-center justify-between gap-3">
-              <div>
-                <h2 className="text-lg font-extrabold">
-                  {editingId ? 'Edit cooperative' : 'Add cooperative'}
-                </h2>
-                <p className="coop-muted mt-1 text-xs font-medium">
-                  A cooperative may serve more than one municipality.
-                </p>
-              </div>
-
-              {editingId && (
-                <button
-                  type="button"
-                  className="coop-button"
-                  onClick={resetForm}
-                  disabled={saving}
-                >
-                  Cancel
-                </button>
-              )}
-            </div>
-
-            <form onSubmit={handleSubmit} className="space-y-5">
-              <div>
-                <label
-                  htmlFor="cooperative-name"
-                  className="mb-1.5 block text-sm font-bold"
-                >
-                  Cooperative name
-                </label>
-                <input
-                  id="cooperative-name"
-                  className="coop-input"
-                  value={form.name}
-                  onChange={(event) => {
-                    setForm((previous) => ({
-                      ...previous,
-                      name: event.target.value,
-                    }));
-                    setFormError('');
-                  }}
-                  placeholder="Enter registered cooperative name"
-                  maxLength={100}
-                  required
-                />
-              </div>
-
-              <div>
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <p className="text-sm font-bold">Municipalities served</p>
-                  <span className="coop-muted text-xs font-semibold">
-                    {form.municipalityIds.length} selected
-                  </span>
-                </div>
-
-                {municipalities.length === 0 ? (
-                  <p className="coop-muted rounded-xl p-3 text-sm">
-                    No municipality options were returned by the server.
-                  </p>
-                ) : (
-                  <div
-                    className="grid grid-cols-1 gap-2 sm:grid-cols-2"
-                    role="group"
-                    aria-label="Select municipalities served"
-                  >
-                    {municipalities.map((municipality) => {
-                      const checked = form.municipalityIds.includes(municipality.id);
-
-                      return (
-                        <label
-                          key={municipality.id}
-                          className="flex min-h-12 cursor-pointer items-center gap-3 rounded-xl border px-3 py-2 text-sm font-semibold"
-                          style={{
-                            background: checked ? 'var(--primary-bg)' : 'var(--surface)',
-                            borderColor: checked ? 'var(--primary)' : 'var(--line)',
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(event) => handleMunicipalityChange(
-                              municipality.id,
-                              event.target.checked,
-                            )}
-                            className="h-4 w-4 shrink-0 accent-green-700"
-                          />
-                          <span>{municipality.name}</span>
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-
-              {formError && (
-                <p role="alert" className="text-sm font-semibold" style={{ color: 'var(--bad)' }}>
-                  {formError}
-                </p>
-              )}
-
-              <button
-                type="submit"
-                className="coop-button coop-primary w-full"
-                disabled={saving || municipalities.length === 0}
-              >
-                {saving
-                  ? 'Saving…'
-                  : editingId
-                    ? 'Save changes'
-                    : 'Create cooperative'}
-              </button>
-            </form>
-          </section>
-
-          <section className="space-y-4">
-            <div className="grid grid-cols-2 gap-3">
-              <div className="coop-card rounded-2xl p-4">
-                <p className="coop-muted text-xs font-bold">Total cooperatives</p>
-                <p className="mt-1 text-3xl font-extrabold tabular-nums">
-                  {cooperatives.length}
-                </p>
-              </div>
-              <div className="coop-card rounded-2xl p-4">
-                <p className="coop-muted text-xs font-bold">Active cooperatives</p>
-                <p className="mt-1 text-3xl font-extrabold tabular-nums">
-                  {activeCount}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex gap-2">
-              <input
-                className="coop-input min-w-0 flex-1"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                placeholder="Search cooperative or municipality"
-                aria-label="Search cooperatives"
-              />
-              <button
-                type="button"
-                className="coop-button"
-                onClick={() => setReloadToken((value) => value + 1)}
-                disabled={loading}
-              >
-                Refresh
-              </button>
-            </div>
-
-            <div className="coop-card overflow-hidden rounded-2xl">
-              <div
-                className="flex items-center justify-between border-b px-4 py-3"
-                style={{ borderColor: 'var(--line)' }}
-              >
-                <h2 className="font-extrabold">Registered cooperatives</h2>
-                <span className="coop-muted text-xs font-bold">
-                  {filteredCooperatives.length} shown
-                </span>
-              </div>
-
-              {loading ? (
-                <div className="coop-muted px-4 py-12 text-center text-sm font-semibold">
-                  Loading cooperatives…
-                </div>
-              ) : filteredCooperatives.length === 0 ? (
-                <div className="px-5 py-12 text-center">
-                  <p className="font-extrabold">
-                    {cooperatives.length === 0
-                      ? 'No cooperatives registered yet'
-                      : 'No matching cooperatives'}
-                  </p>
-                  <p className="coop-muted mt-1 text-sm">
-                    {cooperatives.length === 0
-                      ? 'Create the first cooperative using the form.'
-                      : 'Try another search term.'}
-                  </p>
-                </div>
-              ) : (
-                <ul>
-                  {filteredCooperatives.map((cooperative, index) => {
-                    const municipalityNames = cooperative.municipalityIds
-                      .map((id) => municipalityMap.get(id))
-                      .filter(Boolean);
-
-                    const fallbackNames = cooperative.municipalities
-                      .map((item) => item.name)
-                      .filter(Boolean);
-
-                    const names = municipalityNames.length
-                      ? municipalityNames
-                      : fallbackNames;
-
-                    return (
-                      <li
-                        key={cooperative.id}
-                        className="px-4 py-4"
-                        style={{
-                          borderTop: index === 0 ? 'none' : '1px solid var(--line)',
-                        }}
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <h3 className="break-words font-extrabold">
-                                {cooperative.name}
-                              </h3>
-                              <span
-                                className="coop-chip"
-                                style={{
-                                  background: cooperative.isActive
-                                    ? 'var(--ok-bg)'
-                                    : 'var(--surface-2)',
-                                  color: cooperative.isActive
-                                    ? 'var(--ok)'
-                                    : 'var(--muted)',
-                                }}
-                              >
-                                {cooperative.isActive ? 'Active' : 'Inactive'}
-                              </span>
-                            </div>
-
-                            <p className="coop-muted mt-1 text-xs font-semibold">
-                              {names.length} {names.length === 1 ? 'municipality' : 'municipalities'} served
-                            </p>
-                          </div>
-
-                          <div className="flex shrink-0 gap-2">
-                            <button
-                              type="button"
-                              className="coop-button"
-                              onClick={() => startEditing(cooperative)}
-                            >
-                              Edit
-                            </button>
-                            <button
-                              type="button"
-                              className="coop-button"
-                              onClick={() => handleToggleActive(cooperative)}
-                              disabled={changingId === cooperative.id}
-                            >
-                              {changingId === cooperative.id
-                                ? 'Saving…'
-                                : cooperative.isActive
-                                  ? 'Deactivate'
-                                  : 'Activate'}
-                            </button>
-                          </div>
-                        </div>
-
-                        <div className="mt-3 flex flex-wrap gap-2">
-                          {names.length > 0 ? names.map((name) => (
-                            <span
-                              key={`${cooperative.id}-${name}`}
-                              className="coop-chip"
-                              style={{
-                                background: 'var(--surface-2)',
-                                color: 'var(--muted)',
-                              }}
-                            >
-                              {name}
-                            </span>
-                          )) : (
-                            <span className="coop-muted text-xs">
-                              No municipality links recorded.
-                            </span>
-                          )}
-                        </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
-          </section>
+        <div className="grid grid-cols-2 gap-3">
+          <Card className="p-4">
+            <p className="num text-4xl leading-none">{cooperatives.length}</p>
+            <p className="c-muted mt-1.5 text-sm font-semibold">Total cooperatives</p>
+          </Card>
+          <Card className="p-4">
+            <p className="num c-primary text-4xl leading-none">{activeCount}</p>
+            <p className="c-muted mt-1.5 text-sm font-semibold">Active cooperatives</p>
+          </Card>
         </div>
+
+        <div className="flex items-end justify-between gap-3">
+          <div className="min-w-0">
+            <h2 className="text-lg font-extrabold">Registered cooperatives</h2>
+            <p className="c-muted text-sm font-medium">{cooperatives.length} shown</p>
+          </div>
+          <Btn onClick={reload} disabled={loading} aria-label="Refresh cooperatives">
+            {loading ? <Spinner /> : <Icon name="refresh" />} Refresh
+          </Btn>
+        </div>
+
+        <Card className="overflow-hidden">
+          {loading && cooperatives.length === 0 ? (
+            <p className="c-muted flex items-center justify-center gap-2 py-12 text-sm font-semibold"><Spinner /> Loading cooperatives…</p>
+          ) : loadError ? (
+            <div className="p-4"><Notice>{loadError}</Notice></div>
+          ) : cooperatives.length === 0 ? (
+            <p className="c-muted py-12 text-center text-sm font-semibold">No cooperatives registered yet.</p>
+          ) : (
+            <ul className="ui-divide">
+              {cooperatives.map((c) => {
+                const active = c.isActive !== false;
+                const munis = c.municipalities ?? [];
+                return (
+                  <li key={c.id} className="space-y-3 p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {c.acronym && <Chip tone="info">{c.acronym}</Chip>}
+                          <Chip tone={active ? 'ok' : 'muted'}>{active ? 'Active' : 'Inactive'}</Chip>
+                        </div>
+                        <p className="mt-1.5 break-words font-extrabold">{c.name}</p>
+                        {c.registeredBase && (
+                          <p className="c-muted mt-0.5 flex items-start gap-1 text-sm font-medium">
+                            <Icon name="pin" className="mt-0.5 h-4 w-4 shrink-0" />
+                            <span className="min-w-0 break-words">Registered base: {c.registeredBase}</span>
+                          </p>
+                        )}
+                        <p className="c-muted mt-0.5 text-sm font-medium">
+                          <span className="num">{munis.length}</span> {munis.length === 1 ? 'municipality' : 'municipalities'} served
+                        </p>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Btn size="sm" onClick={() => openEdit(c.id)}><Icon name="edit" className="h-4 w-4" /> Edit</Btn>
+                        <Btn size="sm" variant={active ? 'danger' : 'primary'} onClick={() => handleToggleActive(c)} disabled={togglingId !== null}>
+                          {togglingId === c.id ? <Spinner /> : null} {active ? 'Deactivate' : 'Activate'}
+                        </Btn>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {munis.map((m) => <Chip key={m.id} tone="muted">{m.name}</Chip>)}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Card>
       </main>
+
+      {toast && (
+        <div role="status" aria-live="polite" className="pointer-events-none fixed inset-x-0 z-[60] flex justify-center px-4"
+          style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 1.5rem)' }}>
+          <div className="ui-toast pointer-events-auto flex max-w-md items-center gap-3 rounded-2xl px-4 py-3 text-sm font-bold">
+            <Icon name={toast.type === 'success' ? 'check' : 'alert'} className="h-5 w-5 shrink-0" />
+            <span className="min-w-0 flex-1 break-words">{toast.message}</span>
+            <button onClick={() => setToast(null)} aria-label="Dismiss" className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg opacity-80">
+              <Icon name="x" className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <EditSheet cooperative={editing} onClose={closeEdit} onSave={handleSave} saving={saving} serverError={saveError}
+        municipalities={municipalities} munisLoading={munisLoading} munisError={munisError} />
     </div>
   );
 }
