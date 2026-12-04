@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Scanner } from '@yudiel/react-qr-scanner';
 import apiClient from '../api/axios';
 
@@ -6,35 +6,65 @@ export default function QRScannerModal({ isOpen, onClose, onSuccess }) {
   const [error, setError] = useState('');
   const [isScanning, setIsScanning] = useState(false);
 
+  const scanLockRef = useRef(false);
+  const resetTimerRef = useRef(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setError('');
+      setIsScanning(false);
+      scanLockRef.current = false;
+    }
+
+    return () => {
+      clearTimeout(resetTimerRef.current);
+    };
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const handleScan = async (scannedData) => {
-    if (isScanning) return;
+    // Prevent repeated camera callbacks from submitting the same QR.
+    if (scanLockRef.current) return;
+
+    const qrToken = Array.isArray(scannedData)
+      ? scannedData.find((item) => item?.rawValue)?.rawValue?.trim()
+      : scannedData?.rawValue?.trim();
+
+    if (!qrToken) {
+      setError('Could not read a QR code from the camera.');
+      return;
+    }
+
+    scanLockRef.current = true;
     setIsScanning(true);
     setError('');
 
     try {
-      // The QR code is just the raw signed token string — e.g. "abc123.9f8e7d..."
-      // No JSON parsing needed: it's not a JSON payload, and it never
-      // contains tripId/action anymore. The backend derives both from
-      // the van's current trip state, so the same printed sticker keeps
-      // working correctly at every stage of every future trip.
-      const qrToken = scannedData?.[0]?.rawValue?.trim();
+      const response = await apiClient.post('/trips/qr-scan', {
+        qrToken,
+      });
 
-      if (!qrToken) {
-        throw new Error('Could not read a QR code from the camera.');
-      }
+      // Pass the entire response so the dashboard can use the updated trip
+      // and scan result, not just the success message.
+      onSuccess(response.data);
 
-      // Fixed: was posting to '/trips/scan', which doesn't exist —
-      // the registered route is '/trips/qr-scan'.
-      const response = await apiClient.post('/trips/qr-scan', { qrToken });
-
-      onSuccess(response.data.message);
       onClose();
     } catch (err) {
-      console.error(err);
-      setError(err.response?.data?.error || err.message || 'Scan failed. Try again.');
-      setTimeout(() => setIsScanning(false), 2000);
+      console.error('[QRScannerModal] Scan failed:', err);
+
+      setError(
+        err.response?.data?.error ||
+        err.message ||
+        'Scan failed. Please try again.',
+      );
+
+      clearTimeout(resetTimerRef.current);
+
+      resetTimerRef.current = setTimeout(() => {
+        scanLockRef.current = false;
+        setIsScanning(false);
+      }, 2000);
     }
   };
 
@@ -43,7 +73,13 @@ export default function QRScannerModal({ isOpen, onClose, onSuccess }) {
       <div className="bg-white rounded-xl shadow-2xl w-full max-w-md overflow-hidden relative">
         <div className="bg-blue-900 text-white p-4 flex justify-between items-center">
           <h2 className="font-bold">Scan Van QR Code</h2>
-          <button onClick={onClose} className="text-white hover:text-gray-300 text-xl font-bold">
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-white hover:text-gray-300 text-xl font-bold"
+            aria-label="Close scanner"
+          >
             &times;
           </button>
         </div>
@@ -51,9 +87,15 @@ export default function QRScannerModal({ isOpen, onClose, onSuccess }) {
         <div className="p-4 bg-black relative">
           <Scanner
             onScan={handleScan}
-            onError={() => setError('Camera error. Please check permissions.')}
-            components={{ tracker: true, audio: true }}
+            onError={() => {
+              setError('Camera error. Please check camera permissions.');
+            }}
+            components={{
+              tracker: true,
+              audio: true,
+            }}
           />
+
           {isScanning && (
             <div className="absolute inset-0 bg-white/20 flex items-center justify-center backdrop-blur-sm">
               <span className="bg-blue-600 text-white px-4 py-2 rounded-full font-bold animate-pulse">
@@ -70,7 +112,8 @@ export default function QRScannerModal({ isOpen, onClose, onSuccess }) {
         )}
 
         <div className="p-4 text-center text-sm text-gray-500">
-          Point the camera at the van's QR sticker — one scan advances it to its next stage automatically.
+          Point the camera at the van's permanent QR sticker. The system
+          determines the next valid action from the van's current trip state.
         </div>
       </div>
     </div>
