@@ -124,11 +124,19 @@ function getStoredContactNumbers() {
   const user = readStoredUser();
   return mergeContactNumbers(user?.contactNumber, user?.contactNumbers);
 }
-function persistContactNumbersLocally(numbers) {
+function persistContactNumbersLocally(numbers, registeredNumber = '') {
   try {
     const user = readStoredUser();
     if (!user) return;
-    user.contactNumbers = mergeContactNumbers(user.contactNumber, numbers);
+    const primary =
+      cleanContactNumber(registeredNumber) ||
+      cleanContactNumber(user.contactNumber);
+    // The login response may omit contactNumber. The driver's own trip API
+    // includes it, so cache that registration value for the account screen.
+    if (primary && !cleanContactNumber(user.contactNumber)) {
+      user.contactNumber = primary;
+    }
+    user.contactNumbers = mergeContactNumbers(primary, numbers);
     localStorage.setItem('user', JSON.stringify(user));
   } catch { /* ignore */ }
 }
@@ -431,6 +439,23 @@ export default function DriverDashboard() {
       setTrips((previous) => sortTrips(list.map((trip) => mergeTrip(previous.find((old) => old.id === trip.id), trip))));
       setSelectedId((current) => list.some((trip) => trip.id === current) ? current : sortTrips(list)[0]?.id ?? null);
       setTripMeta((previous) => { const ids = new Set(list.map((trip) => trip.id)); return Object.fromEntries(Object.entries(previous).filter(([id]) => ids.has(id))); });
+
+      // /trips/my-trips includes driver.contactNumber and driver.contactNumbers.
+      // Use that authoritative registration record as well as the separate
+      // contact-list endpoint. This avoids losing the phone when the login
+      // response or the contact-list endpoint omits the registration field.
+      const tripDriver = list.map((trip) => trip?.driver).find((driver) =>
+        cleanContactNumber(driver?.contactNumber) ||
+        (Array.isArray(driver?.contactNumbers) && driver.contactNumbers.length > 0),
+      );
+      if (tripDriver) {
+        const registeredNumber = cleanContactNumber(tripDriver.contactNumber);
+        const tripNumbers = mergeContactNumbers(registeredNumber, tripDriver.contactNumbers);
+        setRegisteredContactNumber((previous) => registeredNumber || previous);
+        setContactNumbers((previous) => mergeContactNumbers(registeredNumber, tripNumbers, previous));
+        persistContactNumbersLocally(tripNumbers, registeredNumber);
+      }
+
       if (!silent) setSeatMap({});
       return list;
     } catch (err) {
@@ -446,6 +471,25 @@ export default function DriverDashboard() {
       const response = await apiClient.get('/trips/live', { signal });
       const list = Array.isArray(response.data) ? response.data : [];
       setFleetTrips(list);
+
+      // The public live-trip response also includes driver.contactNumber.
+      // Use the signed-in driver's own trip (including today's completed
+      // trip) as another source when the profile/contact-list endpoint omits it.
+      const currentUserId = userIdRef.current ?? getStoredUserId();
+      const ownTrip = list.find((trip) =>
+        currentUserId && (trip.driverId === currentUserId || trip.driver?.id === currentUserId),
+      );
+      const ownDriver = ownTrip?.driver;
+      if (ownDriver) {
+        const registeredNumber = cleanContactNumber(ownDriver.contactNumber);
+        const ownNumbers = mergeContactNumbers(registeredNumber, ownDriver.contactNumbers);
+        if (ownNumbers.length > 0) {
+          setRegisteredContactNumber((previous) => registeredNumber || previous);
+          setContactNumbers((previous) => mergeContactNumbers(registeredNumber, ownNumbers, previous));
+          persistContactNumbersLocally(ownNumbers, registeredNumber);
+        }
+      }
+
       setFleetLiveData((previous) => {
         const next = { ...previous };
         for (const trip of list) {
@@ -462,32 +506,48 @@ export default function DriverDashboard() {
       const response = await apiClient.get('/drivers/me/contact-numbers', { signal });
       const payload = response.data ?? {};
       const storedUser = readStoredUser() ?? {};
-      // The registration form stores the original phone in User.contactNumber.
-      // Older contact-number records may still have contactNumbers: []. Always
-      // include the registered number first, then merge any additional numbers.
+      const tripDriver = tripsRef.current.map((trip) => trip?.driver).find(Boolean);
+      const apiNumbers = Array.isArray(payload)
+        ? payload
+        : payload.contactNumbers ?? payload.numbers ?? [];
+      // The separate endpoint may only return additional numbers. Preserve
+      // the registration value already obtained from /trips/my-trips and
+      // never let an empty endpoint response clear the primary phone.
       const primaryNumber =
         cleanContactNumber(payload.contactNumber) ||
         cleanContactNumber(payload.primaryContactNumber) ||
         cleanContactNumber(payload.user?.contactNumber) ||
         cleanContactNumber(payload.driver?.contactNumber) ||
+        cleanContactNumber(tripDriver?.contactNumber) ||
         cleanContactNumber(storedUser.contactNumber);
       const numbers = mergeContactNumbers(
         primaryNumber,
-        payload.contactNumbers,
+        apiNumbers,
+        payload.driver?.contactNumbers,
+        tripDriver?.contactNumbers,
         storedUser.contactNumbers
       );
-      setRegisteredContactNumber(primaryNumber);
-      setContactNumbers(numbers);
-      persistContactNumbersLocally(numbers);
+      setRegisteredContactNumber((previous) => primaryNumber || previous);
+      setContactNumbers((previous) => mergeContactNumbers(primaryNumber, numbers, previous));
+      persistContactNumbersLocally(numbers, primaryNumber);
     } catch (err) {
       if (err?.name !== 'CanceledError' && err?.code !== 'ERR_CANCELED') {
         console.warn('[DriverDashboard] contact numbers fetch failed:', err?.message);
         // Keep the registration phone visible even when the optional list API
         // is temporarily unavailable.
         const storedUser = readStoredUser() ?? {};
-        const primaryNumber = cleanContactNumber(storedUser.contactNumber);
-        setRegisteredContactNumber(primaryNumber);
-        setContactNumbers(mergeContactNumbers(primaryNumber, storedUser.contactNumbers));
+        const tripDriver = tripsRef.current.map((trip) => trip?.driver).find(Boolean);
+        const primaryNumber =
+          cleanContactNumber(tripDriver?.contactNumber) ||
+          cleanContactNumber(storedUser.contactNumber);
+        const fallbackNumbers = mergeContactNumbers(
+          primaryNumber,
+          tripDriver?.contactNumbers,
+          storedUser.contactNumbers,
+        );
+        setRegisteredContactNumber((previous) => primaryNumber || previous);
+        setContactNumbers((previous) => mergeContactNumbers(primaryNumber, fallbackNumbers, previous));
+        persistContactNumbersLocally(fallbackNumbers, primaryNumber);
       }
     }
   }, []);
@@ -564,6 +624,13 @@ export default function DriverDashboard() {
   }, []);
 
   const stopLocationSharing = useCallback(() => {
+    const tripIds = activeIdsRef.current;
+    // Notify the authenticated backend immediately so the public map removes
+    // this van's marker instead of leaving it at an old/fallback position.
+    // The backend checks the JWT owner for every trip ID before clearing it.
+    if (socket.connected && tripIds.length > 0) {
+      socket.emit('driver_location_stopped', { tripIds });
+    }
     if (watchIdRef.current !== null) { navigator.geolocation?.clearWatch(watchIdRef.current); watchIdRef.current = null; }
     clearInterval(heartbeatRef.current); heartbeatRef.current = null;
     lastFixRef.current = null; lastSentFixRef.current = null; bufferRef.current = [];

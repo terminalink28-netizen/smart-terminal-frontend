@@ -35,7 +35,7 @@ import {
 
 const MAP_CENTER = [13.5820477, 124.2192987];
 const REFETCH_INTERVAL_MS = 30_000;
-const GPS_STALE_THRESHOLD_MS = 120_000;
+const GPS_STALE_THRESHOLD_MS = 60_000;
 const OSRM_BASE_URL = 'https://router.project-osrm.org/route/v1/driving';
 
 const HOME_TERMINAL_NAME =
@@ -1016,6 +1016,16 @@ function GpsLine({ gps, data }) {
     );
   }
 
+  if (data?.sharingStopped) {
+    return (
+      <div className="chip-warn flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold">
+        <Icon name="signal" className="h-3.5 w-3.5" />
+        Location sharing stopped
+        {data?.lastSeen ? ` · last seen ${relativeTime(data.lastSeen)}` : ''}
+      </div>
+    );
+  }
+
   if (gps?.isStale) {
     return (
       <div className="chip-warn flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold">
@@ -1486,7 +1496,7 @@ export default function PublicTracking() {
           const existing = next[trip.id];
           if (
             !existing ||
-            fix.lastSeen >= (existing.lastSeen ?? 0)
+            (!existing.sharingStopped && fix.lastSeen > (existing.lastSeen ?? 0))
           ) {
             next[trip.id] = fix;
           }
@@ -1581,7 +1591,7 @@ export default function PublicTracking() {
 
           if (
             !existing ||
-            fix.lastSeen >= (existing.lastSeen ?? 0)
+            (!existing.sharingStopped && fix.lastSeen > (existing.lastSeen ?? 0))
           ) {
             next[tripId] = fix;
           }
@@ -1602,7 +1612,8 @@ export default function PublicTracking() {
 
         if (
           existing &&
-          fix.lastSeen < (existing.lastSeen ?? 0)
+          (fix.lastSeen < (existing.lastSeen ?? 0) ||
+            (existing.sharingStopped && fix.lastSeen <= (existing.lastSeen ?? 0)))
         ) {
           return previous;
         }
@@ -1610,6 +1621,24 @@ export default function PublicTracking() {
         return {
           ...previous,
           [data.tripId]: fix,
+        };
+      });
+    };
+
+    const onVanLocationRemoved = ({ tripId, removedAt } = {}) => {
+      if (typeof tripId !== 'string') return;
+
+      // Retain the last accepted fix as a trip record, but mark it unavailable
+      // for plotting. A newer van_moved event replaces this stopped record.
+      setLiveData((previous) => {
+        const existing = previous[tripId] ?? {};
+        return {
+          ...previous,
+          [tripId]: {
+            ...existing,
+            sharingStopped: true,
+            stoppedAt: typeof removedAt === 'number' ? removedAt : Date.now(),
+          },
         };
       });
     };
@@ -1789,6 +1818,7 @@ export default function PublicTracking() {
     socket.on('connect_error', onConnectError);
     socket.on('initial_locations', onInitialLocations);
     socket.on('van_moved', onVanMoved);
+    socket.on('van_location_removed', onVanLocationRemoved);
     socket.on('seat_update_broadcast', onSeatUpdate);
     socket.on('trip_status_changed', onTripStatusChanged);
     socket.on('trip_dispatched', onTripDispatched);
@@ -1809,6 +1839,7 @@ export default function PublicTracking() {
       socket.off('connect_error', onConnectError);
       socket.off('initial_locations', onInitialLocations);
       socket.off('van_moved', onVanMoved);
+      socket.off('van_location_removed', onVanLocationRemoved);
       socket.off('seat_update_broadcast', onSeatUpdate);
       socket.off('trip_status_changed', onTripStatusChanged);
       socket.off('trip_dispatched', onTripDispatched);
@@ -1969,45 +2000,29 @@ export default function PublicTracking() {
         data?.positionTrusted !== false &&
         (accuracy === null || accuracy <= UNUSABLE_ACCURACY_M);
 
-      const isLive = hasGps && !isStale && isTrusted;
+      const isStopped = Boolean(data?.sharingStopped);
+      const isLive = hasGps && !isStale && isTrusted && !isStopped;
 
       if (isLive) {
         return {
           position: [data.lat, data.lng],
           hasFix: true,
           isStale: false,
+          isStopped: false,
           isTrusted,
           isLive: true,
           accuracy,
         };
       }
 
-      // A van without a usable fix still appears at its known starting point
-      // while boarding or preparing to leave. Do not invent a location for a
-      // vehicle already travelling or for completed trips.
-      if (
-        trip.status === 'BOARDING' ||
-        trip.status === 'QUEUED' ||
-        trip.status === 'DEPARTING'
-      ) {
-        const fallback = getTripEndpoints(trip).start;
-
-        if (fallback) {
-          return {
-            position: fallback,
-            hasFix: hasGps,
-            isStale,
-            isTrusted,
-            isLive: false,
-            accuracy,
-          };
-        }
-      }
-
+      // Never place a van at its municipality or route origin when GPS is
+      // unavailable. The trip remains in the list and its last fix is retained
+      // for the details panel, but the map marker disappears.
       return {
         position: null,
         hasFix: hasGps,
-        isStale,
+        isStale: isStale || isStopped,
+        isStopped,
         isTrusted,
         isLive: false,
         accuracy,
@@ -2419,12 +2434,20 @@ export default function PublicTracking() {
               {boardingTrips.map((trip) => {
                 const seats = resolveSeatInfo(trip);
                 const isFull = seats.available === 0;
+                const data = liveData[trip.id];
+                const gps = resolveTripPosition(trip);
+                const locationRecord = data?.lastSeen
+                  ? `${data.sharingStopped ? 'Sharing stopped' : gps.isLive ? 'Live GPS' : 'GPS offline'} · last seen ${relativeTime(data.lastSeen)}`
+                  : data?.sharingStopped
+                    ? 'Location sharing stopped'
+                    : 'No live location shared yet';
 
                 return (
                   <VanRow
                     key={trip.id}
                     trip={trip}
                     onOpen={openTrip}
+                    subtitle={`${tripDirectionText(trip)} · ${locationRecord}`}
                     trailing={
                       <span className="flex flex-col items-end gap-1.5">
                         <Seats
@@ -2468,13 +2491,16 @@ export default function PublicTracking() {
                 const seats = resolveSeatInfo(trip);
                 const gps = resolveTripPosition(trip);
                 const eta = liveEtas[trip.id];
+                const locationRecord = data?.lastSeen
+                  ? `${data.sharingStopped ? 'Sharing stopped' : gps.isLive ? 'Live GPS' : 'GPS offline'} · last seen ${relativeTime(data.lastSeen)}`
+                  : 'No live location shared yet';
 
                 return (
                   <VanRow
                     key={trip.id}
                     trip={trip}
                     onOpen={openTrip}
-                    subtitle={`${tripRouteLabel(trip)}${eta ? ` · arrives ${formatTime(eta.eta) ?? '—'}` : ''}`}
+                    subtitle={`${tripRouteLabel(trip)}${eta ? ` · arrives ${formatTime(eta.eta) ?? '—'}` : ''} · ${locationRecord}`}
                     trailing={
                       <span className="flex flex-col items-end gap-1.5">
                         <Seats
@@ -2919,8 +2945,8 @@ export default function PublicTracking() {
 
           {activeTrips.length > 0 && liveCount === 0 && (
             <div className="ui-map-overlay pointer-events-none absolute left-1/2 top-16 z-[1000] flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-center gap-2 rounded-2xl px-4 py-3 text-center text-xs font-bold">
-              <Spinner className="h-4 w-4" />
-              Waiting for drivers to share their GPS…
+              <Icon name="signal" className="h-4 w-4 shrink-0" />
+              No vans are sharing live GPS right now. Their trip records remain listed.
             </div>
           )}
         </main>
@@ -3083,6 +3109,12 @@ export default function PublicTracking() {
               {sheetTrip.actualDeparture && (
                 <DetailRow label="Last departure">
                   {formatDateTime(sheetTrip.actualDeparture)}
+                </DetailRow>
+              )}
+
+              {sheetLive?.lastSeen && !sheetGps?.isLive && (
+                <DetailRow label="Last known GPS update">
+                  {formatDateTime(sheetLive.lastSeen)}
                 </DetailRow>
               )}
 
