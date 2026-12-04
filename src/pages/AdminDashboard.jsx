@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import apiClient from '../api/axios';
+import { useNavigate } from 'react-router-dom';
 
 // High-contrast elevated flat UI (in the spirit of Grab / Google Maps):
 //   • Flat white cards lifted by one soft shadow, 16px corners, strong text contrast
@@ -10,6 +11,8 @@ import apiClient from '../api/axios';
 //     sections reached from a bottom navigation bar (top tabs from 768px up)
 // For notched phones, index.html should use:
 //   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+
+const navigate = useNavigate();
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -1403,6 +1406,15 @@ export default function AdminDashboard() {
           <Btn variant="ghost" size="icon" onClick={toggleTheme} aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
             <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
           </Btn>
+          <Btn
+  size="sm"
+  onClick={() => navigate('/admin/cooperatives')}
+  title="Manage cooperatives"
+>
+  <Icon name="users" className="h-4 w-4" />
+  <span className="hidden sm:inline">Cooperatives</span>
+  <span className="sm:hidden">Coops</span>
+</Btn>
           <Btn onClick={handleLogout} disabled={loggingOut}>
             {loggingOut ? <Spinner /> : <Icon name="logout" className="h-[18px] w-[18px]" />} Logout
           </Btn>
