@@ -650,49 +650,239 @@ function StaffSheet({ open, onClose, onSubmit, isLoading, serverError, onClearEr
   );
 }
 
-function ApplicationSheet({ app, onClose, onApprove, onReject, approving, rejecting, error }) {
+function ApplicationSheet({
+  app,
+  onClose,
+  onApprove,
+  onReject,
+  approving,
+  rejecting,
+  error,
+  cooperatives,
+  cooperativesLoading,
+  cooperativesError,
+}) {
   const [step, setStep] = useState('review');
   const [reason, setReason] = useState('');
-  useEffect(() => { setStep('review'); setReason(''); }, [app?.id]);
+  const [selectedCooperativeId, setSelectedCooperativeId] = useState('');
+
+  const eligibleCooperatives = useMemo(() => {
+    if (!app?.requestedMunicipalityId) return [];
+
+    return cooperatives.filter((cooperative) =>
+      cooperative.isActive !== false &&
+      Array.isArray(cooperative.municipalities) &&
+      cooperative.municipalities.some(
+        (municipality) =>
+          municipality.id === app.requestedMunicipalityId,
+      ),
+    );
+  }, [app?.requestedMunicipalityId, cooperatives]);
+
+  useEffect(() => {
+    setStep('review');
+    setReason('');
+
+    if (!app) {
+      setSelectedCooperativeId('');
+      return;
+    }
+
+    const preferredCooperative = eligibleCooperatives.find(
+      (cooperative) => cooperative.id === app.requestedCooperativeId,
+    );
+
+    setSelectedCooperativeId(
+      preferredCooperative?.id ??
+      eligibleCooperatives[0]?.id ??
+      '',
+    );
+  }, [app?.id, cooperatives, eligibleCooperatives]);
 
   const footer = !app ? null : step === 'review' ? (
     <div className="grid grid-cols-2 gap-3">
-      <Btn variant="danger" size="lg" onClick={() => setStep('reject')} disabled={approving}>Reject</Btn>
-      <Btn variant="primary" size="lg" onClick={() => onApprove(app)} disabled={approving}>{approving ? <Spinner /> : <Icon name="check" />} Approve</Btn>
+      <Btn
+        variant="danger"
+        size="lg"
+        onClick={() => setStep('reject')}
+        disabled={approving}
+      >
+        Reject
+      </Btn>
+
+      <Btn
+        variant="primary"
+        size="lg"
+        onClick={() => onApprove(app, selectedCooperativeId)}
+        disabled={
+          approving ||
+          cooperativesLoading ||
+          !selectedCooperativeId
+        }
+      >
+        {approving ? <Spinner /> : <Icon name="check" />}
+        Approve
+      </Btn>
     </div>
   ) : (
     <div className="grid grid-cols-2 gap-3">
-      <Btn size="lg" onClick={() => setStep('review')} disabled={rejecting}>Back</Btn>
-      <Btn variant="dangerSolid" size="lg" onClick={() => onReject(app, reason)} disabled={rejecting}>{rejecting ? <Spinner /> : null} Confirm reject</Btn>
+      <Btn
+        size="lg"
+        onClick={() => setStep('review')}
+        disabled={rejecting}
+      >
+        Back
+      </Btn>
+
+      <Btn
+        variant="dangerSolid"
+        size="lg"
+        onClick={() => onReject(app, reason)}
+        disabled={rejecting}
+      >
+        {rejecting ? <Spinner /> : null}
+        Confirm reject
+      </Btn>
     </div>
   );
 
   return (
-    <Sheet open={Boolean(app)} onClose={onClose} locked={approving || rejecting} title={app?.name ?? ''} subtitle="Driver application" footer={footer}>
+    <Sheet
+      open={Boolean(app)}
+      onClose={onClose}
+      locked={approving || rejecting}
+      title={app?.name ?? ''}
+      subtitle="Driver application"
+      footer={footer}
+    >
       {app && (
         <div className="space-y-4">
           {error && <Notice>{error}</Notice>}
+
           {step === 'review' ? (
             <>
               {app.licensePhotoUrl ? (
-                <img src={app.licensePhotoUrl} alt={`${app.name}'s driver's license`} className="ui-soft max-h-72 w-full rounded-2xl object-contain" />
+                <img
+                  src={app.licensePhotoUrl}
+                  alt={`${app.name}'s driver's license`}
+                  className="ui-soft max-h-72 w-full rounded-2xl object-contain"
+                />
               ) : (
-                <div className="ui-soft c-muted flex h-32 items-center justify-center rounded-2xl text-sm font-semibold">No license photo uploaded</div>
+                <div className="ui-soft c-muted flex h-32 items-center justify-center rounded-2xl text-sm font-semibold">
+                  No license photo uploaded
+                </div>
               )}
+
               <dl>
-                <DetailRow label="Driver ID">{app.driverId ?? '—'}</DetailRow>
-                <DetailRow label="Van plate"><span className="num">{app.assignedVan?.plateNumber ?? '—'}</span></DetailRow>
-                <DetailRow label="Contact">{app.contactNumber || '—'}</DetailRow>
-                <DetailRow label="Applied">{formatTimestamp(app.createdAt)}</DetailRow>
+                <DetailRow label="Driver ID">
+                  {app.driverId ?? '—'}
+                </DetailRow>
+
+                <DetailRow label="Van plate">
+                  <span className="num">
+                    {app.assignedVan?.plateNumber ?? '—'}
+                  </span>
+                </DetailRow>
+
+                <DetailRow label="Van capacity">
+                  {app.assignedVan?.capacity
+                    ? `${app.assignedVan.capacity} seats`
+                    : '—'}
+                </DetailRow>
+
+                <DetailRow label="Contact">
+                  {app.contactNumber || '—'}
+                </DetailRow>
+
+                <DetailRow label="Applied">
+                  {formatTimestamp(app.createdAt)}
+                </DetailRow>
+
+                <DetailRow label="Requested municipality">
+                  {app.requestedMunicipality?.name ?? 'Not specified'}
+                </DetailRow>
+
+                <DetailRow label="Requested cooperative">
+                  {app.requestedCooperative?.name ?? 'Not specified'}
+                </DetailRow>
               </dl>
+
+              <div className="space-y-2">
+                <Field
+                  label="Approved cooperative assignment"
+                  required
+                  hint="Choose an active cooperative serving the driver's requested municipality."
+                >
+                  <select
+                    value={selectedCooperativeId}
+                    onChange={(event) =>
+                      setSelectedCooperativeId(event.target.value)
+                    }
+                    disabled={
+                      cooperativesLoading ||
+                      eligibleCooperatives.length === 0
+                    }
+                    className="ui-input h-12 w-full rounded-xl px-3.5 font-medium"
+                  >
+                    <option value="">
+                      {cooperativesLoading
+                        ? 'Loading cooperatives…'
+                        : 'Select a cooperative'}
+                    </option>
+
+                    {eligibleCooperatives.map((cooperative) => (
+                      <option
+                        key={cooperative.id}
+                        value={cooperative.id}
+                      >
+                        {cooperative.name}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+
+                {cooperativesError && (
+                  <Notice>{cooperativesError}</Notice>
+                )}
+
+                {!cooperativesLoading &&
+                  !cooperativesError &&
+                  !app.requestedMunicipalityId && (
+                    <Notice tone="warn">
+                      This application has no requested municipality.
+                      The administrator must resolve the application before approval.
+                    </Notice>
+                  )}
+
+                {!cooperativesLoading &&
+                  !cooperativesError &&
+                  app.requestedMunicipalityId &&
+                  eligibleCooperatives.length === 0 && (
+                    <Notice tone="warn">
+                      No active cooperative currently serves this municipality.
+                      Register or activate an eligible cooperative before approving this driver.
+                    </Notice>
+                  )}
+              </div>
             </>
           ) : (
             <>
               <p className="c-muted text-sm font-medium">
-                <strong style={{ color: 'var(--text)' }}>{app.name}</strong>'s application will be rejected and the van they registered will be removed. A reason is optional.
+                <strong style={{ color: 'var(--text)' }}>
+                  {app.name}
+                </strong>
+                's application will be rejected and the van they registered
+                will be removed. A reason is optional.
               </p>
-              <textarea value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Reason (optional)" rows={4} maxLength={300}
-                className="ui-input w-full rounded-xl px-3.5 py-3 font-medium" />
+
+              <textarea
+                value={reason}
+                onChange={(event) => setReason(event.target.value)}
+                placeholder="Reason (optional)"
+                rows={4}
+                maxLength={300}
+                className="ui-input w-full rounded-xl px-3.5 py-3 font-medium"
+              />
             </>
           )}
         </div>
@@ -1138,6 +1328,9 @@ export default function AdminDashboard() {
   const [pendingDrivers, setPendingDrivers] = useState([]);
   const [pendingLoading, setPendingLoading] = useState(true);
   const [pendingError, setPendingError]     = useState('');
+  const [cooperatives, setCooperatives] = useState([]);
+  const [cooperativesLoading, setCooperativesLoading] = useState(true);
+  const [cooperativesError, setCooperativesError] = useState('');
   const [approving, setApproving]           = useState(false);
   const [rejecting, setRejecting]           = useState(false);
   const [appError, setAppError]             = useState('');
@@ -1199,6 +1392,43 @@ export default function AdminDashboard() {
     })();
     return () => ctrl.abort();
   }, [reloadToken]);
+
+  useEffect(() => {
+  const ctrl = new AbortController();
+
+  async function loadCooperatives() {
+    setCooperativesLoading(true);
+    setCooperativesError('');
+
+    try {
+      const { data: raw } = await apiClient.get('/admin/cooperatives', {
+        signal: ctrl.signal,
+      });
+
+      const rows = Array.isArray(raw?.cooperatives)
+        ? raw.cooperatives
+        : Array.isArray(raw)
+          ? raw
+          : [];
+
+      setCooperatives(rows);
+    } catch (err) {
+      if (isCanceled(err) || handleAuthFailure(err)) return;
+
+      setCooperativesError(
+        describeApiError(err, 'Failed to load cooperatives.'),
+      );
+    } finally {
+      if (!ctrl.signal.aborted) {
+        setCooperativesLoading(false);
+      }
+    }
+  }
+
+  loadCooperatives();
+
+  return () => ctrl.abort();
+}, [reloadToken]);
 
   // ── Actions ──
   const handleLogout = useCallback(async () => {
@@ -1277,39 +1507,43 @@ export default function AdminDashboard() {
 
   const closeApp = useCallback(() => { if (!approving && !rejecting) { setAppId(null); setAppError(''); } }, [approving, rejecting]);
 
-  const handleApproveDriver = useCallback(async (driver) => {
-    setApproving(true);
-    setAppError('');
-    try {
-      await apiClient.patch(`/admin/drivers/${driver.id}/approve`);
-      setPendingDrivers((prev) => prev.filter((d) => d.id !== driver.id));
-      setAppId(null);
-      showToast('success', `${driver.name} was approved and can now log in.`);
-      reload();
-    } catch (err) {
-      if (handleAuthFailure(err)) return;
-      setAppError(describeApiError(err, `Could not approve ${driver.name}.`));
-    } finally {
-      setApproving(false);
-    }
-  }, [showToast, reload]);
+  const handleApproveDriver = useCallback(async (driver, cooperativeId) => {
+  if (!cooperativeId) {
+    setAppError('Select a cooperative before approving this driver.');
+    return;
+  }
 
-  const handleRejectDriver = useCallback(async (driver, reason) => {
-    setRejecting(true);
-    setAppError('');
-    try {
-      await apiClient.patch(`/admin/drivers/${driver.id}/reject`, { reason: reason?.trim() || undefined });
-      setPendingDrivers((prev) => prev.filter((d) => d.id !== driver.id));
-      setAppId(null);
-      showToast('success', `${driver.name}'s application was rejected.`);
-      reload();
-    } catch (err) {
-      if (handleAuthFailure(err)) return;
-      setAppError(describeApiError(err, 'Could not reject this application.'));
-    } finally {
-      setRejecting(false);
-    }
-  }, [showToast, reload]);
+  setApproving(true);
+  setAppError('');
+
+  try {
+    const { data: result } = await apiClient.patch(
+      `/admin/drivers/${driver.id}/approve`,
+      { cooperativeId },
+    );
+
+    setPendingDrivers((previous) =>
+      previous.filter((item) => item.id !== driver.id),
+    );
+
+    setAppId(null);
+
+    showToast(
+      'success',
+      result?.message ?? `${driver.name} was approved and assigned to a cooperative.`,
+    );
+
+    reload();
+  } catch (err) {
+    if (handleAuthFailure(err)) return;
+
+    setAppError(
+      describeApiError(err, `Could not approve ${driver.name}.`),
+    );
+  } finally {
+    setApproving(false);
+  }
+}, [showToast, reload]);
 
   const handleExportAudit = useCallback(async () => {
     setExporting(true);
@@ -1453,12 +1687,18 @@ export default function AdminDashboard() {
       )}
 
       <StaffSheet open={staffOpen} onClose={closeStaff} onSubmit={handleSubmitStaff} isLoading={staffSaving} serverError={staffError} onClearError={clearStaffError} />
-      <ApplicationSheet app={selectedApp} onClose={closeApp} onApprove={handleApproveDriver} onReject={handleRejectDriver} approving={approving} rejecting={rejecting} error={appError} />
-      <VanSheet van={selectedVan} onClose={() => setVanId(null)} onDelete={askDeleteVan} />
-      <UserSheet user={selectedUser} onClose={() => setUserId(null)} onToggle={handleToggleActive} onDelete={askDeleteUser} toggling={togglingId === selectedUser?.id} />
-      <ConfirmDeleteSheet target={pendingDelete} onClose={closeDelete} onConfirm={handleConfirmDelete} isLoading={deleting} serverError={deleteError} />
-      <AuditEntrySheet entry={auditEntry} onClose={() => setAuditEntry(null)} />
-      <AuditFiltersSheet open={filtersOpen} onClose={() => setFiltersOpen(false)} trail={trail} />
+      <ApplicationSheet
+  app={selectedApp}
+  onClose={closeApp}
+  onApprove={handleApproveDriver}
+  onReject={handleRejectDriver}
+  approving={approving}
+  rejecting={rejecting}
+  error={appError}
+  cooperatives={cooperatives}
+  cooperativesLoading={cooperativesLoading}
+  cooperativesError={cooperativesError}
+/>
     </>,
   );
 }
