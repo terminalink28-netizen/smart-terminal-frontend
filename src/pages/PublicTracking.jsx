@@ -1,113 +1,196 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { MapContainer, TileLayer, Marker, ZoomControl, Circle, Polyline, useMap } from 'react-leaflet';
+import {
+  MapContainer,
+  TileLayer,
+  Marker,
+  ZoomControl,
+  Circle,
+  Polyline,
+  useMap,
+} from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import apiClient from '../api/axios';
 import { socket } from '../api/socket';
-import { VIRAC_HUB, getCoordinatesForDestination } from '../components/townCoordinates';
+import {
+  VIRAC_HUB,
+  getCoordinatesForDestination,
+} from '../components/townCoordinates';
 
-// ─── What commuters see ──────────────────────────────────────────────────────
+// Public commuter tracking page.
 //
-// A trip is a round trip of two legs, tracked by `direction`:
-//   OUTBOUND  municipality → terminal
-//   RETURN    terminal → municipality (after the dispatcher's check-in scan)
-//
-// Terminal flow:
-//   1. A van reaches the terminal and the dispatcher scans it in. It is now
-//      WAITING at the terminal (QUEUED, no queue yet): shown as "Just arrived".
-//   2. The dispatcher puts it in a cooperative's queue. It boards right away if
-//      that queue's boarding slot is free, otherwise it waits in line (QUEUED
-//      with a queue, shown with its position in that queue).
-//   3. It leaves the terminal and is on the road to its municipality.
-//
-// One driver can run several trips at once, so a van can appear in more than one
-// row. The map shows one marker per van and lists its trips in the details sheet.
-//
-// Design system is shared with the dispatcher page (same tokens, Plus Jakarta
-// Sans, bottom sheet, bottom navigation). Van colours show which town the van
-// is from (Gigmoto blue, Viga red, …) so commuters can spot their van at a glance.
+// Current Terminalink rules:
+// - A van has one unfinished trip at a time because its permanent QR identifies
+//   the van, not an individual trip.
+// - Terminal QR check-in changes the trip to RETURN / BOARDING immediately.
+// - Every checked-in van may board simultaneously. There are no cooperative
+//   FIFO queues, queue positions, or waiting-for-another-van states.
+// - The backend is authoritative for seat counts and resets them to Van.capacity
+//   at terminal check-in.
+// - /trips/live returns all unfinished trips plus completed trips for the
+//   current Asia/Manila calendar day.
+// - Completed trips remain visible in the Completed today section but are not
+//   plotted as active vehicles on the map.
 
 const MAP_CENTER = [13.5820477, 124.2192987];
-const REFETCH_INTERVAL_MS    = 30_000;
+const REFETCH_INTERVAL_MS = 30_000;
 const GPS_STALE_THRESHOLD_MS = 120_000;
-const OSRM_BASE_URL          = 'https://router.project-osrm.org/route/v1/driving';
+const OSRM_BASE_URL = 'https://router.project-osrm.org/route/v1/driving';
 
-const HOME_TERMINAL_NAME  = 'Provincial Integrated Transport Terminal and Business Complex';
+const HOME_TERMINAL_NAME =
+  'Provincial Integrated Transport Terminal and Business Complex';
 const HOME_TERMINAL_SHORT = 'Terminal';
-
-// Shared with the admin and dispatcher pages so the theme choice carries across.
 const THEME_KEY = 'terminalink_admin_theme';
 
-const BOARDING_STATUSES    = ['BOARDING'];
-const QUEUED_STATUSES      = ['QUEUED'];
-const DRIVING_STATUSES     = ['DEPARTING', 'DEPARTED', 'ARRIVING', 'DELAYED'];
-const ETA_STATUSES         = ['DEPARTING', 'DEPARTED', 'ARRIVING', 'DELAYED'];
-const MAP_VISIBLE_STATUSES = [...BOARDING_STATUSES, ...QUEUED_STATUSES, ...DRIVING_STATUSES];
-const STATUS_PRIORITY      = ['DEPARTED', 'ARRIVING', 'DEPARTING', 'DELAYED', 'BOARDING', 'QUEUED'];
+const BOARDING_STATUSES = ['BOARDING'];
+const DRIVING_STATUSES = [
+  'DEPARTING',
+  'DEPARTED',
+  'ARRIVING',
+  'DELAYED',
+];
+const LEGACY_TERMINAL_STATUSES = ['QUEUED'];
+const ETA_STATUSES = [
+  'DEPARTING',
+  'DEPARTED',
+  'ARRIVING',
+  'DELAYED',
+];
+const MAP_VISIBLE_STATUSES = [
+  ...BOARDING_STATUSES,
+  ...DRIVING_STATUSES,
+  ...LEGACY_TERMINAL_STATUSES,
+];
+const STATUS_PRIORITY = [
+  'DEPARTED',
+  'ARRIVING',
+  'DEPARTING',
+  'DELAYED',
+  'BOARDING',
+  'QUEUED',
+];
 
-const STOPPED_THRESHOLD_KMH    = 2;
-const MOVING_HEADING_KMH       = 4;
+const STOPPED_THRESHOLD_KMH = 2;
+const MOVING_HEADING_KMH = 4;
 const LOW_ACCURACY_THRESHOLD_M = 75;
-const UNUSABLE_ACCURACY_M      = 250;
-const ROUTE_RECALC_DISTANCE_M  = 250;
+const UNUSABLE_ACCURACY_M = 250;
+const ROUTE_RECALC_DISTANCE_M = 250;
 
-const EMPTY_ROUTE = { tripId: null, coords: [], loading: false, error: '', distanceMeters: null, durationSeconds: null };
+const EMPTY_ROUTE = {
+  tripId: null,
+  coords: [],
+  loading: false,
+  error: '',
+  distanceMeters: null,
+  durationSeconds: null,
+};
 
 const TABS = [
   { id: 'vans', label: 'Vans', icon: 'list' },
-  { id: 'map',  label: 'Map',  icon: 'map' },
+  { id: 'map', label: 'Map', icon: 'map' },
 ];
 
-// ─── Van colour = the town the van is from ───────────────────────────────────
+// ─── Van colour = municipality of origin ─────────────────────────────────────
 
 const TOWN_COLORS = {
-  gigmoto:    '#2563eb', // blue
-  viga:       '#dc2626', // red
-  virac:      '#059669', // green
-  baras:      '#d97706', // amber
-  bato:       '#7c3aed', // violet
-  caramoran:  '#0891b2', // cyan
-  pandan:     '#db2777', // pink
-  panganiban: '#ea580c', // orange
-  'san andres': '#65a30d', // lime
-  'san miguel': '#0d9488', // teal
-  bagamanoc:  '#4f46e5', // indigo
+  gigmoto: '#2563eb',
+  viga: '#dc2626',
+  virac: '#059669',
+  baras: '#d97706',
+  bato: '#7c3aed',
+  caramoran: '#0891b2',
+  pandan: '#db2777',
+  panganiban: '#ea580c',
+  'san andres': '#65a30d',
+  'san miguel': '#0d9488',
+  bagamanoc: '#4f46e5',
 };
-const FALLBACK_COLORS = ['#be185d', '#0369a1', '#a16207', '#6d28d9', '#15803d', '#b91c1c'];
+
+const FALLBACK_COLORS = [
+  '#be185d',
+  '#0369a1',
+  '#a16207',
+  '#6d28d9',
+  '#15803d',
+  '#b91c1c',
+];
+
 const UNKNOWN_TOWN_COLOR = '#475467';
 
-function hashString(s) {
-  let h = 0;
-  for (let i = 0; i < s.length; i += 1) h = (h * 31 + s.charCodeAt(i)) >>> 0;
-  return h;
+function hashString(value) {
+  let hash = 0;
+
+  for (let index = 0; index < value.length; index += 1) {
+    hash = (hash * 31 + value.charCodeAt(index)) >>> 0;
+  }
+
+  return hash;
 }
 
 const normaliseTown = (name) =>
-  String(name ?? '').replace(/\s*terminal$/i, '').trim().toLowerCase();
+  String(name ?? '')
+    .replace(/\s*terminal$/i, '')
+    .trim()
+    .toLowerCase();
 
 function townColor(key) {
-  if (!key) return UNKNOWN_TOWN_COLOR;
+  if (!key || key === 'unknown') return UNKNOWN_TOWN_COLOR;
   if (TOWN_COLORS[key]) return TOWN_COLORS[key];
-  const match = Object.keys(TOWN_COLORS).find((k) => key.startsWith(k) || k.startsWith(key));
+
+  const match = Object.keys(TOWN_COLORS).find(
+    (town) => key.startsWith(town) || town.startsWith(key),
+  );
+
   if (match) return TOWN_COLORS[match];
+
   return FALLBACK_COLORS[hashString(key) % FALLBACK_COLORS.length];
 }
 
 // ─── Status ──────────────────────────────────────────────────────────────────
 
 const STATUS_META = {
-  BOARDING:  { label: 'Boarding',    tone: 'ok',     hex: '#059669' },
-  DEPARTING: { label: 'Departing',   tone: 'warn',   hex: '#d97706' },
-  DEPARTED:  { label: 'On the road', tone: 'info',   hex: '#2563eb' },
-  ARRIVING:  { label: 'On the road', tone: 'info',   hex: '#2563eb' },
-  QUEUED:    { label: 'In queue',    tone: 'violet', hex: '#7c3aed' },
-  DELAYED:   { label: 'Delayed',     tone: 'warn',   hex: '#ea580c' },
+  BOARDING: {
+    label: 'Boarding now',
+    tone: 'ok',
+    hex: '#059669',
+  },
+  DEPARTING: {
+    label: 'Preparing to depart',
+    tone: 'warn',
+    hex: '#d97706',
+  },
+  DEPARTED: {
+    label: 'On the road',
+    tone: 'info',
+    hex: '#2563eb',
+  },
+  ARRIVING: {
+    label: 'On the road',
+    tone: 'info',
+    hex: '#2563eb',
+  },
+  QUEUED: {
+    label: 'Terminal status updating',
+    tone: 'warn',
+    hex: '#d97706',
+  },
+  DELAYED: {
+    label: 'Delayed',
+    tone: 'warn',
+    hex: '#ea580c',
+  },
+  COMPLETED: {
+    label: 'Completed',
+    tone: 'muted',
+    hex: '#667085',
+  },
 };
-const PENDING_META = { label: 'Just arrived', tone: 'warn', hex: '#d97706' };
-const statusMeta = (s) => STATUS_META[s] ?? STATUS_META.DEPARTED;
 
-// ─── Theme (identical tokens to the dispatcher page) ─────────────────────────
+const statusMeta = (status) =>
+  STATUS_META[status] ?? STATUS_META.DEPARTED;
+
+// ─── Theme ───────────────────────────────────────────────────────────────────
 
 const THEME_CSS = `
 @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
@@ -132,18 +215,19 @@ const THEME_CSS = `
 }
 .ui-root *:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
 .num{font-variant-numeric:tabular-nums;font-weight:800;letter-spacing:-.02em}
-
 .ui-card{background:var(--surface);box-shadow:var(--shadow)}
 .ui-soft{background:var(--surface-2)}
 .ui-line{border-color:var(--line)}
 .ui-divide>*+*{border-top:1px solid var(--line)}
 .c-muted{color:var(--muted)}.c-primary{color:var(--primary)}.c-ok{color:var(--ok)}.c-warn{color:var(--warn)}
 .c-bad{color:var(--bad)}.c-info{color:var(--info)}.c-violet{color:var(--violet)}
-.chip-ok{background:var(--ok-bg);color:var(--ok)}.chip-warn{background:var(--warn-bg);color:var(--warn)}
-.chip-bad{background:var(--bad-bg);color:var(--bad)}.chip-info{background:var(--info-bg);color:var(--info)}
-.chip-violet{background:var(--violet-bg);color:var(--violet)}.chip-muted{background:var(--neutral-bg);color:var(--muted)}
+.chip-ok{background:var(--ok-bg);color:var(--ok)}
+.chip-warn{background:var(--warn-bg);color:var(--warn)}
+.chip-bad{background:var(--bad-bg);color:var(--bad)}
+.chip-info{background:var(--info-bg);color:var(--info)}
+.chip-violet{background:var(--violet-bg);color:var(--violet)}
+.chip-muted{background:var(--neutral-bg);color:var(--muted)}
 .chip-primary{background:var(--primary-bg);color:var(--primary)}
-
 .ui-btn{border:1.5px solid transparent;transition:background .15s,filter .15s,transform .1s;touch-action:manipulation}
 .ui-btn:active:not(:disabled){transform:scale(.98)}
 .ui-btn:disabled{opacity:.5;cursor:not-allowed}
@@ -157,19 +241,15 @@ const THEME_CSS = `
 }
 .ui-row{transition:background .12s}
 .ui-row:active{background:var(--surface-2)}
-
 .town-pill{border:1.5px solid var(--line);background:var(--surface);color:var(--text);transition:background .12s,border-color .12s;touch-action:manipulation}
 .town-pill[aria-pressed="true"]{background:var(--text);color:var(--surface);border-color:var(--text)}
 .no-scrollbar{scrollbar-width:none;-ms-overflow-style:none}
 .no-scrollbar::-webkit-scrollbar{display:none}
-
 .ui-header{background:var(--surface);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
 .ui-nav{background:var(--surface);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);box-shadow:0 -4px 14px rgba(16,24,40,.06)}
 .ui-pad{padding-left:max(1rem,env(safe-area-inset-left));padding-right:max(1rem,env(safe-area-inset-right))}
 .van-marker{transition:transform 1.2s linear}
 .ui-map-overlay{background:var(--surface);box-shadow:var(--shadow)}
-
-/* Bottom sheet: slides up on phones, centred dialog from 768px, docked panel from 1024px */
 @keyframes sheet-up{from{transform:translateY(100%)}to{transform:none}}
 @keyframes fade-in{from{opacity:0}to{opacity:1}}
 @keyframes pop-in{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:none}}
@@ -184,63 +264,90 @@ const THEME_CSS = `
 }
 @media (min-width:1024px){
   .sheet-dock-wrap{background:transparent!important;pointer-events:none;align-items:flex-start!important;justify-content:flex-end!important;padding:1rem!important}
-  .sheet-dock-wrap .sheet-panel{pointer-events:auto;max-width:24rem!important;margin-top:4.25rem;max-height:calc(100dvh - 7rem);box-shadow:0 12px 40px rgba(16,24,40,.22)}
+  .sheet-dock-wrap .sheet-panel{pointer-events:auto;max-width:24rem!important;margin-top:4.25rem;max-height:calc(100dvh - 7rem);box-shadow:0 12px 40px rgba(0,0,0,.22)}
 }
-@media (prefers-reduced-motion:reduce){
-  .sheet-scrim,.sheet-panel{animation:none}
-  .ui-btn,.van-marker{transition:none}
-}
+@media (prefers-reduced-motion:reduce){.sheet-scrim,.sheet-panel{animation:none}.ui-btn,.van-marker{transition:none}}
 `;
 
 // ─── Icons ───────────────────────────────────────────────────────────────────
 
-const VAN_PATH = 'M3 16V7a1 1 0 011-1h9l5 5h2a1 1 0 011 1v4M3 16h2m12 0h-6M7 18a1.5 1.5 0 100-3 1.5 1.5 0 000 3zM17 18a1.5 1.5 0 100-3 1.5 1.5 0 000 3z';
+const VAN_PATH =
+  'M3 16V7a1 1 0 011-1h9l5 5h2a1 1 0 011 1v4M3 16h2m12 0h-6M7 18a1.5 1.5 0 100-3 1.5 1.5 0 000 3zM17 18a1.5 1.5 0 100-3 1.5 1.5 0 000 3z';
 
 const ICONS = {
-  van:      VAN_PATH,
-  building: 'M4 21V5a1 1 0 011-1h8a1 1 0 011 1v16M14 9h5a1 1 0 011 1v11M3 21h18M8 8h2M8 12h2M8 16h2',
-  map:      'M9 4l-6 2v14l6-2 6 2 6-2V4l-6 2-6-2zM9 4v14M15 6v14',
-  list:     'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
-  chevron:  'M9 6l6 6-6 6',
-  sun:      'M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4M12 16a4 4 0 100-8 4 4 0 000 8z',
-  moon:     'M20 14.5A8 8 0 019.5 4 8 8 0 1020 14.5z',
-  lock:     'M7 11V8a5 5 0 0110 0v3M6 11h12a1 1 0 011 1v7a1 1 0 01-1 1H6a1 1 0 01-1-1v-7a1 1 0 011-1z',
-  x:        'M6 6l12 12M18 6L6 18',
-  alert:    'M12 9v4M12 17h.01M10.3 4l-8 14a2 2 0 001.7 3h16a2 2 0 001.7-3l-8-14a2 2 0 00-3.4 0z',
-  phone:    'M5 4h4l2 5-2.5 1.5a11 11 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2z',
-  locate:   'M12 2v3M12 19v3M2 12h3M19 12h3M12 17a5 5 0 100-10 5 5 0 000 10z',
-  signal:   'M5 19v-3M10 19v-7M15 19V9M20 19V5',
-  users:    'M16 20v-1a4 4 0 00-4-4H8a4 4 0 00-4 4v1M10 11a3.5 3.5 0 100-7 3.5 3.5 0 000 7zM20 20v-1a4 4 0 00-3-3.9M16 4.1a3.5 3.5 0 010 6.8',
+  van: VAN_PATH,
+  building:
+    'M4 21V5a1 1 0 011-1h8a1 1 0 011 1v16M14 9h5a1 1 0 011 1v11M3 21h18M8 8h2M8 12h2M8 16h2',
+  map: 'M9 4l-6 2v14l6-2 6 2 6-2V4l-6 2-6-2zM9 4v14M15 6v14',
+  list: 'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
+  chevron: 'M9 6l6 6-6 6',
+  sun:
+    'M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4M12 16a4 4 0 100-8 4 4 0 000 8z',
+  moon: 'M20 14.5A8 8 0 019.5 4 8 8 0 1020 14.5z',
+  lock:
+    'M7 11V8a5 5 0 0110 0v3M6 11h12a1 1 0 011 1v7a1 1 0 01-1 1H6a1 1 0 01-1-1v-7a1 1 0 011-1z',
+  x: 'M6 6l12 12M18 6L6 18',
+  alert:
+    'M12 9v4M12 17h.01M10.3 4l-8 14a2 2 0 001.7 3h16a2 2 0 001.7-3l-8-14a2 2 0 00-3.4 0z',
+  phone:
+    'M5 4h4l2 5-2.5 1.5a11 11 0 005 5L15 13l5 2v4a2 2 0 01-2 2A16 16 0 013 6a2 2 0 012-2z',
+  locate:
+    'M12 2v3M12 19v3M2 12h3M19 12h3M12 17a5 5 0 100-10 5 5 0 000 10z',
+  signal: 'M5 19v-3M10 19v-7M15 19V9M20 19V5',
+  users:
+    'M16 20v-1a4 4 0 00-4-4H8a4 4 0 00-4 4v1M10 11a3.5 3.5 0 100-7 3.5 3.5 0 000 7zM20 20v-1a4 4 0 00-3-3.9M16 4.1a3.5 3.5 0 010 6.8',
+  check: 'M5 13l4 4L19 7',
+  clock: 'M12 7v5l3 2M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
 };
 
 function Icon({ name, className = 'h-5 w-5' }) {
   return (
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"
-      strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
-      <path d={ICONS[name]} />
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d={ICONS[name] ?? ICONS.alert} />
     </svg>
   );
 }
 
-// ─── Map icons: every marker is a van, coloured by its town ──────────────────
+// ─── Map marker icons ────────────────────────────────────────────────────────
 
 const markerCache = new Map();
+
 function getVanMarkerIcon(color, statusHex, heading, selected) {
-  const bucket = typeof heading === 'number' ? (Math.round(heading / 30) * 30) % 360 : null;
+  const bucket =
+    typeof heading === 'number'
+      ? (Math.round(heading / 30) * 30) % 360
+      : null;
+
   const key = `${color}|${statusHex}|${bucket ?? 'n'}|${selected}`;
-  if (markerCache.has(key)) return markerCache.get(key);
+
+  if (markerCache.has(key)) {
+    return markerCache.get(key);
+  }
 
   const size = selected ? 44 : 36;
   const glyph = selected ? 24 : 20;
-  const pointer = bucket === null ? '' : `
-    <div style="position:absolute;inset:-8px;transform:rotate(${bucket}deg)">
-      <div style="position:absolute;left:50%;top:-3px;margin-left:-6px;width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-bottom:10px solid ${color}"></div>
-    </div>`;
+  const pointer =
+    bucket === null
+      ? ''
+      : `<div style="position:absolute;inset:-8px;transform:rotate(${bucket}deg)">
+          <div style="position:absolute;left:50%;top:-3px;margin-left:-6px;width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-bottom:10px solid ${color}"></div>
+        </div>`;
 
   const icon = L.divIcon({
     className: 'van-marker',
     html: `<div style="position:relative;width:${size}px;height:${size}px">${pointer}
-      <div style="width:100%;height:100%;border-radius:50%;background:${color};border:3px solid #fff;display:flex;align-items:center;justify-content:center;box-shadow:${selected ? `0 0 0 4px ${color}40,` : ''}0 3px 10px rgba(15,23,42,.4)">
+      <div style="width:100%;height:100%;border-radius:50%;background:${color};border:3px solid #fff;display:flex;align-items:center;justify-content:center;box-shadow:${
+        selected ? `0 0 0 4px ${color}40,` : ''
+      }0 3px 10px rgba(15,23,42,.4)">
         <svg viewBox="0 0 24 24" width="${glyph}" height="${glyph}" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${VAN_PATH}"/></svg>
       </div>
       <span style="position:absolute;right:-3px;bottom:-3px;width:13px;height:13px;border-radius:50%;background:${statusHex};border:2.5px solid #fff"></span>
@@ -248,6 +355,7 @@ function getVanMarkerIcon(color, statusHex, heading, selected) {
     iconSize: [size, size],
     iconAnchor: [size / 2, size / 2],
   });
+
   markerCache.set(key, icon);
   return icon;
 }
@@ -255,173 +363,329 @@ function getVanMarkerIcon(color, statusHex, heading, selected) {
 const hubIcon = L.divIcon({
   className: '',
   html: `<div style="width:34px;height:34px;border-radius:10px;background:#0B1220;border:3px solid #fff;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(15,23,42,.4)">
-    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${ICONS.building}"/></svg></div>`,
+    <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="${ICONS.building}"/></svg>
+  </div>`,
   iconSize: [34, 34],
   iconAnchor: [17, 17],
 });
 
-// ─── Pure helpers ────────────────────────────────────────────────────────────
+// ─── Data helpers ────────────────────────────────────────────────────────────
 
-const msToKmh = (mps) => (typeof mps !== 'number' || Number.isNaN(mps) ? null : Math.round(mps * 3.6));
+const msToKmh = (mps) =>
+  typeof mps !== 'number' || Number.isNaN(mps)
+    ? null
+    : Math.round(mps * 3.6);
 
-function relativeTime(ts) {
-  if (!ts) return null;
-  const s = Math.floor((Date.now() - ts) / 1000);
-  if (s < 10) return 'just now';
-  if (s < 60) return `${s}s ago`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ago`;
+function relativeTime(timestamp) {
+  if (!timestamp) return null;
+
+  const seconds = Math.max(
+    0,
+    Math.floor((Date.now() - timestamp) / 1000),
+  );
+
+  if (seconds < 10) return 'just now';
+  if (seconds < 60) return `${seconds}s ago`;
+
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+
   return 'over an hour ago';
 }
 
 const isHomeTerminal = (name) =>
-  typeof name === 'string' && name.trim().toLowerCase() === HOME_TERMINAL_NAME.toLowerCase();
-const shortPlaceName = (name) =>
-  (isHomeTerminal(name) ? HOME_TERMINAL_SHORT : (name ?? 'Unknown').replace(/\s*Terminal$/i, ''));
+  typeof name === 'string' &&
+  name.trim().toLowerCase() === HOME_TERMINAL_NAME.toLowerCase();
 
-function formatTime(iso) {
-  if (!iso) return null;
-  try { return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }); }
-  catch { return null; }
+const shortPlaceName = (name) =>
+  isHomeTerminal(name)
+    ? HOME_TERMINAL_SHORT
+    : (name ?? 'Unknown').replace(/\s*Terminal$/i, '');
+
+function formatTime(value) {
+  if (!value) return null;
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+
+  return new Intl.DateTimeFormat('en-PH', {
+    timeZone: 'Asia/Manila',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(date);
+}
+
+function formatDateTime(value) {
+  if (!value) return null;
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+
+  return new Intl.DateTimeFormat('en-PH', {
+    timeZone: 'Asia/Manila',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(date);
 }
 
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds)) return null;
-  const mins = Math.max(1, Math.round(seconds / 60));
-  if (mins < 60) return `${mins} min`;
-  const h = Math.floor(mins / 60);
-  const r = mins % 60;
-  return r > 0 ? `${h}h ${r}m` : `${h}h`;
+
+  const minutes = Math.max(1, Math.round(seconds / 60));
+  if (minutes < 60) return `${minutes} min`;
+
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+
+  return remainder > 0
+    ? `${hours}h ${remainder}m`
+    : `${hours}h`;
 }
 
 function speedLabel(smoothedSpeedMps) {
   const kmh = msToKmh(smoothedSpeedMps);
+
   if (kmh === null) return 'Speed unavailable';
   if (kmh < STOPPED_THRESHOLD_KMH) return 'Stopped';
+
   return `${kmh} km/h`;
 }
 
 function haversineMeters(a, b) {
-  const R = 6_371_000;
+  const radius = 6_371_000;
   const dLat = ((b.lat - a.lat) * Math.PI) / 180;
   const dLng = ((b.lng - a.lng) * Math.PI) / 180;
   const lat1 = (a.lat * Math.PI) / 180;
   const lat2 = (b.lat * Math.PI) / 180;
-  const h = Math.sin(dLat / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(h));
+
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) *
+      Math.cos(lat2) *
+      Math.sin(dLng / 2) ** 2;
+
+  return 2 * radius * Math.asin(Math.sqrt(h));
 }
 
 function accuracyRing(accuracy) {
-  return typeof accuracy === 'number' && accuracy > LOW_ACCURACY_THRESHOLD_M ? '#f59e0b' : '#0f766e';
+  return typeof accuracy === 'number' &&
+    accuracy > LOW_ACCURACY_THRESHOLD_M
+    ? '#f59e0b'
+    : '#0f766e';
 }
 
-/** Normalises a fix from either HTTP (`liveLocation`) or socket (`van_moved`). */
 function normaliseFix(input) {
   if (!input) return null;
+
   const lat = typeof input.lat === 'number' ? input.lat : null;
   const lng = typeof input.lng === 'number' ? input.lng : null;
-  if (lat === null || lng === null) return null;
 
-  const rawSpeed = typeof input.speed === 'number' ? input.speed : null;
-  const smoothedSpeed = typeof input.smoothedSpeed === 'number' ? input.smoothedSpeed : rawSpeed;
-  const stamp =
-    typeof input.timestamp === 'number' ? input.timestamp :
-    typeof input.lastSeen === 'number'  ? input.lastSeen  : Date.now();
+  if (
+    lat === null ||
+    lng === null ||
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    return null;
+  }
+
+  const rawSpeed =
+    typeof input.speed === 'number'
+      ? input.speed
+      : null;
+
+  const smoothedSpeed =
+    typeof input.smoothedSpeed === 'number'
+      ? input.smoothedSpeed
+      : rawSpeed;
+
+  const rawStamp =
+    typeof input.timestamp === 'number'
+      ? input.timestamp
+      : typeof input.lastSeen === 'number'
+        ? input.lastSeen
+        : Date.now();
+
+  const stamp = rawStamp < 10_000_000_000
+    ? rawStamp * 1000
+    : rawStamp;
 
   return {
-    lat, lng,
+    lat,
+    lng,
     speed: rawSpeed,
     smoothedSpeed,
-    accuracy: typeof input.accuracy === 'number' ? input.accuracy : null,
-    heading: typeof input.heading === 'number' ? input.heading : null,
+    accuracy:
+      typeof input.accuracy === 'number'
+        ? input.accuracy
+        : null,
+    heading:
+      typeof input.heading === 'number'
+        ? input.heading
+        : null,
     positionTrusted: input.positionTrusted !== false,
-    lastSeen: Math.min(stamp, Date.now()), // device clocks can run ahead
+    lastSeen: Math.min(stamp, Date.now()),
   };
 }
 
-/** Seat count priority: live socket value → persisted trip row → van capacity. */
-function resolveSeatInfo(trip, liveEntry) {
-  const liveAvailable = liveEntry?.availableSeats;
-  const liveTotal     = liveEntry?.totalSeats;
-  const tripAvailable = typeof trip?.availableSeats === 'number' ? trip.availableSeats : null;
-  const tripTotal     = typeof trip?.totalSeats === 'number' ? trip.totalSeats : null;
-  const vanCapacity   = trip?.van?.capacity ?? null;
+function resolveSeatInfo(trip) {
+  const capacity =
+    typeof trip?.van?.capacity === 'number'
+      ? trip.van.capacity
+      : null;
 
-  const available = liveAvailable ?? tripAvailable ?? vanCapacity;
-  const total     = liveTotal ?? tripTotal ?? vanCapacity ?? available;
-  return { available, total, isLive: typeof liveAvailable === 'number' };
+  const total =
+    typeof trip?.totalSeats === 'number'
+      ? trip.totalSeats
+      : capacity;
+
+  const rawAvailable =
+    typeof trip?.availableSeats === 'number'
+      ? trip.availableSeats
+      : total;
+
+  const available =
+    typeof rawAvailable === 'number' &&
+    typeof total === 'number'
+      ? Math.max(0, Math.min(rawAvailable, total))
+      : rawAvailable;
+
+  return { available, total };
 }
 
 function getDriverContacts(driver) {
   if (!driver) return [];
-  if (Array.isArray(driver.contactNumbers) && driver.contactNumbers.length > 0) return driver.contactNumbers.filter(Boolean);
-  if (typeof driver.contactNumber === 'string' && driver.contactNumber) return [driver.contactNumber];
+
+  if (
+    Array.isArray(driver.contactNumbers) &&
+    driver.contactNumbers.length > 0
+  ) {
+    return driver.contactNumbers.filter(Boolean);
+  }
+
+  if (
+    typeof driver.contactNumber === 'string' &&
+    driver.contactNumber
+  ) {
+    return [driver.contactNumber];
+  }
+
   return [];
 }
 
-const getDirection = (trip) => (trip?.direction === 'RETURN' ? 'RETURN' : 'OUTBOUND');
+const getDirection = (trip) =>
+  trip?.direction === 'RETURN' ? 'RETURN' : 'OUTBOUND';
 
-// The queue a trip belongs to: the dispatcher's choice, else the van's own cooperative.
-const queueIdOf   = (trip) => trip?.queueCooperativeId ?? trip?.van?.cooperativeId ?? null;
-const queueNameOf = (trip) => trip?.queueCooperative?.name ?? trip?.van?.cooperative?.name ?? null;
-// Scanned in at the terminal but not yet put in a cooperative's queue.
-const isPendingQueue = (trip) =>
-  getDirection(trip) === 'RETURN' && trip?.status === 'QUEUED' && !trip?.queueCooperativeId;
-
-// The town a van is from (route origin). Colours and filters use this.
 function townOf(trip) {
   const name = shortPlaceName(trip?.route?.origin);
   const key = normaliseTown(name) || 'unknown';
-  return { key, name, color: townColor(key) };
+
+  return {
+    key,
+    name: name || 'Unknown town',
+    color: townColor(key),
+  };
 }
 
-// Direction-aware endpoints: OUTBOUND municipality → terminal, RETURN terminal → municipality.
 function getTripEndpoints(trip) {
-  const originCoords =
-    getCoordinatesForDestination(trip.route?.origin) ?? (isHomeTerminal(trip.route?.origin) ? VIRAC_HUB : null);
-  const destinationCoords =
-    getCoordinatesForDestination(trip.route?.destination) ?? (isHomeTerminal(trip.route?.destination) ? VIRAC_HUB : null);
+  const originName = trip?.route?.origin;
+  const destinationName = trip?.route?.destination;
 
-  if (getDirection(trip) === 'RETURN') return { start: VIRAC_HUB, end: originCoords ?? VIRAC_HUB };
-  return { start: originCoords ?? VIRAC_HUB, end: destinationCoords ?? VIRAC_HUB };
+  const originCoords =
+    getCoordinatesForDestination(originName) ??
+    (isHomeTerminal(originName) ? VIRAC_HUB : null);
+
+  const destinationCoords =
+    getCoordinatesForDestination(destinationName) ??
+    (isHomeTerminal(destinationName) ? VIRAC_HUB : null);
+
+  if (getDirection(trip) === 'RETURN') {
+    return {
+      start: VIRAC_HUB,
+      end: originCoords ?? VIRAC_HUB,
+    };
+  }
+
+  return {
+    start: originCoords ?? VIRAC_HUB,
+    end: destinationCoords ?? VIRAC_HUB,
+  };
 }
 
 function tripRouteLabel(trip) {
-  const o = shortPlaceName(trip.route?.origin);
-  return getDirection(trip) === 'RETURN' ? `${HOME_TERMINAL_SHORT} → ${o}` : `${o} → ${HOME_TERMINAL_SHORT}`;
+  const origin = shortPlaceName(trip?.route?.origin);
+
+  return getDirection(trip) === 'RETURN'
+    ? `${HOME_TERMINAL_SHORT} → ${origin}`
+    : `${origin} → ${HOME_TERMINAL_SHORT}`;
 }
 
-// Where the van is heading on its current leg.
-const legDestination = (trip) =>
-  (getDirection(trip) === 'RETURN' ? shortPlaceName(trip.route?.origin) : HOME_TERMINAL_SHORT);
+function legDestination(trip) {
+  return getDirection(trip) === 'RETURN'
+    ? shortPlaceName(trip?.route?.origin)
+    : HOME_TERMINAL_SHORT;
+}
 
 function tripDirectionText(trip) {
-  const o = shortPlaceName(trip.route?.origin);
-  if (getDirection(trip) === 'RETURN') {
-    if (isPendingQueue(trip)) return 'Arrived at the terminal, waiting to be placed in a queue';
-    if (trip.status === 'QUEUED') {
-      const q = queueNameOf(trip);
-      return q ? `Waiting in the ${q} queue` : 'Waiting in the terminal queue';
-    }
-    if (trip.status === 'BOARDING') return `Boarding at the terminal for ${o}`;
-    if (trip.status === 'DEPARTING') return `Leaving the terminal for ${o}`;
-    return `Heading to ${o}`;
+  const origin = shortPlaceName(trip?.route?.origin);
+
+  if (trip?.status === 'COMPLETED') {
+    return `Trip completed at ${formatTime(trip.actualArrival) ?? 'the recorded time'}.`;
   }
-  if (trip.status === 'BOARDING')  return `Boarding at ${o}`;
-  if (trip.status === 'DEPARTING') return `Leaving ${o} for the terminal`;
-  return 'Heading to the terminal';
+
+  if (trip?.status === 'QUEUED') {
+    return 'Terminal check-in status is being updated. Please refresh shortly.';
+  }
+
+  if (getDirection(trip) === 'RETURN') {
+    if (trip.status === 'BOARDING') {
+      return `Boarding at the terminal for ${origin}. All checked-in vans may board simultaneously.`;
+    }
+
+    if (trip.status === 'DEPARTING') {
+      return `Preparing to leave the terminal for ${origin}.`;
+    }
+
+    return `Heading to ${origin}.`;
+  }
+
+  if (trip.status === 'BOARDING') {
+    return `Boarding at ${origin}.`;
+  }
+
+  if (trip.status === 'DEPARTING') {
+    return `Preparing to leave ${origin} for the terminal.`;
+  }
+
+  return 'Heading to the terminal.';
 }
 
 function useIsDesktop() {
   const query = '(min-width: 1024px)';
-  const [matches, setMatches] = useState(() => typeof window !== 'undefined' && window.matchMedia(query).matches);
+
+  const [matches, setMatches] = useState(() =>
+    typeof window !== 'undefined' &&
+    window.matchMedia(query).matches,
+  );
+
   useEffect(() => {
-    const mq = window.matchMedia(query);
-    const onChange = (e) => setMatches(e.matches);
-    setMatches(mq.matches);
-    mq.addEventListener?.('change', onChange);
-    return () => mq.removeEventListener?.('change', onChange);
+    const mediaQuery = window.matchMedia(query);
+    const onChange = (event) => setMatches(event.matches);
+
+    setMatches(mediaQuery.matches);
+    mediaQuery.addEventListener?.('change', onChange);
+
+    return () => {
+      mediaQuery.removeEventListener?.('change', onChange);
+    };
   }, []);
+
   return matches;
 }
 
@@ -430,43 +694,113 @@ function useTheme() {
     try {
       const saved = localStorage.getItem(THEME_KEY);
       if (saved === 'light' || saved === 'dark') return saved;
-    } catch { /* ignore */ }
-    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    } catch {
+      // Ignore storage errors.
+    }
+
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches
+      ? 'dark'
+      : 'light';
   });
+
   useEffect(() => {
-    try { localStorage.setItem(THEME_KEY, theme); } catch { /* ignore */ }
+    try {
+      localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // Ignore storage errors.
+    }
   }, [theme]);
-  const toggle = useCallback(() => setTheme((t) => (t === 'dark' ? 'light' : 'dark')), []);
+
+  const toggle = useCallback(() => {
+    setTheme((current) =>
+      current === 'dark' ? 'light' : 'dark',
+    );
+  }, []);
+
   return [theme, toggle];
 }
 
-// ─── Primitives (same as the dispatcher page) ────────────────────────────────
+// ─── UI primitives ───────────────────────────────────────────────────────────
 
-const BTN_BASE = 'ui-btn inline-flex items-center justify-center gap-2 rounded-xl text-sm font-bold';
-const BTN_SIZES = { md: 'h-11 px-4 sm:h-10', sm: 'h-10 px-3 text-xs sm:h-9', lg: 'h-12 px-5 text-base', icon: 'h-11 w-11 sm:h-10 sm:w-10' };
-const BTN_VARIANTS = { default: 'b-default', primary: 'b-primary', ghost: 'b-ghost' };
+const BTN_BASE =
+  'ui-btn inline-flex items-center justify-center gap-2 rounded-xl text-sm font-bold';
 
-function Btn({ variant = 'default', size = 'md', className = '', type = 'button', children, ...rest }) {
-  return <button type={type} className={`${BTN_BASE} ${BTN_SIZES[size]} ${BTN_VARIANTS[variant]} ${className}`} {...rest}>{children}</button>;
+const BTN_SIZES = {
+  md: 'h-11 px-4 sm:h-10',
+  sm: 'h-10 px-3 text-xs sm:h-9',
+  lg: 'h-12 px-5 text-base',
+  icon: 'h-11 w-11 sm:h-10 sm:w-10',
+};
+
+const BTN_VARIANTS = {
+  default: 'b-default',
+  primary: 'b-primary',
+  ghost: 'b-ghost',
+};
+
+function Btn({
+  variant = 'default',
+  size = 'md',
+  className = '',
+  type = 'button',
+  children,
+  ...rest
+}) {
+  return (
+    <button
+      type={type}
+      className={`${BTN_BASE} ${BTN_SIZES[size]} ${BTN_VARIANTS[variant]} ${className}`}
+      {...rest}
+    >
+      {children}
+    </button>
+  );
 }
 
 function Card({ className = '', children, ...rest }) {
-  return <section className={`ui-card rounded-2xl ${className}`} {...rest}>{children}</section>;
+  return (
+    <section
+      className={`ui-card rounded-2xl ${className}`}
+      {...rest}
+    >
+      {children}
+    </section>
+  );
 }
 
 function Chip({ tone = 'muted', children }) {
-  return <span className={`chip-${tone} inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-bold`}>{children}</span>;
+  return (
+    <span
+      className={`chip-${tone} inline-flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-xs font-bold`}
+    >
+      {children}
+    </span>
+  );
 }
 
 function Spinner({ className = 'h-4 w-4' }) {
-  return <span className={`inline-block animate-spin rounded-full border-2 border-current border-t-transparent ${className}`} role="status" aria-label="Loading" />;
+  return (
+    <span
+      className={`inline-block animate-spin rounded-full border-2 border-current border-t-transparent ${className}`}
+      role="status"
+      aria-label="Loading"
+    />
+  );
 }
 
 function Notice({ tone = 'bad', children, action }) {
   return (
-    <div role={tone === 'bad' ? 'alert' : undefined} className={`chip-${tone} flex items-start gap-2 rounded-xl px-3 py-2.5 text-sm font-semibold`}>
-      <Icon name="alert" className="mt-0.5 h-4 w-4 shrink-0" />
-      <div className="min-w-0 flex-1 break-words">{children}</div>
+    <div
+      role={tone === 'bad' ? 'alert' : undefined}
+      className={`chip-${tone} flex items-start gap-2 rounded-xl px-3 py-2.5 text-sm font-semibold`}
+    >
+      <Icon
+        name="alert"
+        className="mt-0.5 h-4 w-4 shrink-0"
+      />
+      <div className="min-w-0 flex-1 break-words">
+        {children}
+      </div>
       {action}
     </div>
   );
@@ -475,9 +809,15 @@ function Notice({ tone = 'bad', children, action }) {
 function EmptyState({ icon = 'van', title, children }) {
   return (
     <div className="flex flex-col items-center px-6 py-8 text-center">
-      <span className="chip-muted mb-3 flex h-14 w-14 items-center justify-center rounded-full"><Icon name={icon} className="h-6 w-6" /></span>
+      <span className="chip-muted mb-3 flex h-14 w-14 items-center justify-center rounded-full">
+        <Icon name={icon} className="h-6 w-6" />
+      </span>
       <p className="font-bold">{title}</p>
-      {children && <p className="c-muted mt-1 max-w-xs text-sm font-medium">{children}</p>}
+      {children && (
+        <p className="c-muted mt-1 max-w-xs text-sm font-medium">
+          {children}
+        </p>
+      )}
     </div>
   );
 }
@@ -485,8 +825,12 @@ function EmptyState({ icon = 'van', title, children }) {
 function DetailRow({ label, children }) {
   return (
     <div className="ui-line flex items-start justify-between gap-4 border-b py-3 last:border-b-0">
-      <dt className="c-muted shrink-0 text-sm font-medium">{label}</dt>
-      <dd className="min-w-0 break-words text-right text-sm font-bold">{children}</dd>
+      <dt className="c-muted shrink-0 text-sm font-medium">
+        {label}
+      </dt>
+      <dd className="min-w-0 break-words text-right text-sm font-bold">
+        {children}
+      </dd>
     </div>
   );
 }
@@ -495,25 +839,34 @@ function SectionHeader({ title, count, hint }) {
   return (
     <div className="mb-2 mt-1">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-lg font-extrabold tracking-tight">{title}</h2>
+        <h2 className="text-lg font-extrabold tracking-tight">
+          {title}
+        </h2>
         {count !== undefined && <Chip>{count}</Chip>}
       </div>
-      {hint && <p className="c-muted text-xs font-medium">{hint}</p>}
+      {hint && (
+        <p className="c-muted text-xs font-medium">{hint}</p>
+      )}
     </div>
   );
 }
 
-function StatusChip({ status, pending = false }) {
-  const m = pending ? PENDING_META : statusMeta(status);
-  return <Chip tone={m.tone}>{m.label}</Chip>;
+function StatusChip({ status }) {
+  const meta = statusMeta(status);
+  return <Chip tone={meta.tone}>{meta.label}</Chip>;
 }
 
-// "10/14": bold, tabular, readable at a glance. Turns red when the van is full.
 function Seats({ available, total, big = false }) {
   if (available == null || total == null) return null;
+
   return (
-    <span className={`num leading-none ${big ? 'text-4xl' : 'text-lg'} ${available === 0 ? 'c-bad' : ''}`}>
-      {available}<span className="c-muted font-bold">/{total}</span>
+    <span
+      className={`num leading-none ${big ? 'text-4xl' : 'text-lg'} ${
+        available === 0 ? 'c-bad' : ''
+      }`}
+    >
+      {available}
+      <span className="c-muted font-bold">/{total}</span>
     </span>
   );
 }
@@ -521,27 +874,37 @@ function Seats({ available, total, big = false }) {
 function MetricTile({ label, value, tone }) {
   return (
     <div className="ui-card min-w-0 rounded-2xl px-2 py-3 text-center">
-      <p className={`num text-2xl leading-none ${tone ? `c-${tone}` : ''}`}>{value}</p>
-      <p className="c-muted mt-1.5 truncate text-[11px] font-bold">{label}</p>
+      <p className={`num text-2xl leading-none ${tone ? `c-${tone}` : ''}`}>
+        {value}
+      </p>
+      <p className="c-muted mt-1.5 truncate text-[11px] font-bold">
+        {label}
+      </p>
     </div>
   );
 }
 
-// Small coloured dot + town name, so a van's town is readable without the map.
 function TownTag({ town }) {
   return (
     <span className="inline-flex items-center gap-1.5">
-      <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: town.color }} />
+      <span
+        className="h-2.5 w-2.5 shrink-0 rounded-full"
+        style={{ background: town.color }}
+      />
       <span>{town.name}</span>
     </span>
   );
 }
 
-// Round van avatar in the van's town colour (same van glyph as the map marker).
 function VanAvatar({ color }) {
   return (
-    <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white"
-      style={{ background: color, boxShadow: '0 0 0 3px var(--surface), 0 0 0 4.5px ' + color + '55' }}>
+    <span
+      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-white"
+      style={{
+        background: color,
+        boxShadow: `0 0 0 3px var(--surface), 0 0 0 4.5px ${color}55`,
+      }}
+    >
       <Icon name="van" />
     </span>
   );
@@ -549,13 +912,22 @@ function VanAvatar({ color }) {
 
 function DriverContacts({ driver }) {
   const numbers = getDriverContacts(driver);
-  if (!numbers.length) return <span className="c-muted">None on file</span>;
+
+  if (!numbers.length) {
+    return <span className="c-muted">None on file</span>;
+  }
+
   return (
     <span className="flex flex-wrap justify-end gap-1.5">
-      {numbers.map((n) => (
-        <a key={n} href={`tel:${n.replace(/\s/g, '')}`} onClick={(e) => e.stopPropagation()}
-          className="chip-info inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-bold tabular-nums">
-          <Icon name="phone" className="h-3 w-3" /> {n}
+      {numbers.map((number) => (
+        <a
+          key={number}
+          href={`tel:${number.replace(/\s/g, '')}`}
+          onClick={(event) => event.stopPropagation()}
+          className="chip-info inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-bold tabular-nums"
+        >
+          <Icon name="phone" className="h-3 w-3" />
+          {number}
         </a>
       ))}
     </span>
@@ -564,209 +936,418 @@ function DriverContacts({ driver }) {
 
 function EtaCountdown({ etaIso }) {
   const [label, setLabel] = useState('');
+
   useEffect(() => {
     if (!etaIso) return undefined;
+
     const tick = () => {
-      const diff = new Date(etaIso).getTime() - Date.now();
-      if (diff <= 0) { setLabel('Arriving now'); return; }
-      const h = Math.floor(diff / 3_600_000);
-      const m = Math.floor((diff % 3_600_000) / 60_000);
-      const s = Math.floor((diff % 60_000) / 1_000);
-      setLabel(h > 0 ? `${h}h ${m}m away` : m > 0 ? `${m}m ${s}s away` : `${s}s away`);
+      const difference =
+        new Date(etaIso).getTime() - Date.now();
+
+      if (!Number.isFinite(difference)) {
+        setLabel('');
+        return;
+      }
+
+      if (difference <= 0) {
+        setLabel('Arriving now');
+        return;
+      }
+
+      const hours = Math.floor(difference / 3_600_000);
+      const minutes = Math.floor(
+        (difference % 3_600_000) / 60_000,
+      );
+      const seconds = Math.floor(
+        (difference % 60_000) / 1000,
+      );
+
+      setLabel(
+        hours > 0
+          ? `${hours}h ${minutes}m away`
+          : minutes > 0
+            ? `${minutes}m ${seconds}s away`
+            : `${seconds}s away`,
+      );
     };
+
     tick();
+
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
   }, [etaIso]);
+
   if (!etaIso || !label) return null;
+
   return <span className="tabular-nums">{label}</span>;
 }
 
-// One line describing the van's live GPS state.
 function GpsLine({ gps, data }) {
-  if (gps.isLive) {
-    const weak = typeof gps.accuracy === 'number' && gps.accuracy > LOW_ACCURACY_THRESHOLD_M;
+  if (gps?.isLive) {
+    const weak =
+      typeof gps.accuracy === 'number' &&
+      gps.accuracy > LOW_ACCURACY_THRESHOLD_M;
+
     return (
       <div className="chip-ok flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-xs font-bold">
-        <span className="flex items-center gap-1.5">
-          <span className="relative flex h-2 w-2">
-            <span className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-70" style={{ background: 'var(--ok)' }} />
-            <span className="relative inline-flex h-2 w-2 rounded-full" style={{ background: 'var(--ok)' }} />
+        <span className="flex min-w-0 items-center gap-1.5">
+          <span className="relative flex h-2 w-2 shrink-0">
+            <span
+              className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-70"
+              style={{ background: 'var(--ok)' }}
+            />
+            <span
+              className="relative inline-flex h-2 w-2 rounded-full"
+              style={{ background: 'var(--ok)' }}
+            />
           </span>
-          Live · {speedLabel(data?.smoothedSpeed)}
-          {weak && <span className="c-warn font-semibold">· weak GPS</span>}
+          <span className="truncate">
+            Live · {speedLabel(data?.smoothedSpeed)}
+            {weak && (
+              <span className="c-warn font-semibold"> · weak GPS</span>
+            )}
+          </span>
         </span>
-        {data?.lastSeen && <span className="font-semibold opacity-80">{relativeTime(data.lastSeen)}</span>}
+
+        {data?.lastSeen && (
+          <span className="shrink-0 font-semibold opacity-80">
+            {relativeTime(data.lastSeen)}
+          </span>
+        )}
       </div>
     );
   }
-  if (gps.isStale) {
+
+  if (gps?.isStale) {
     return (
       <div className="chip-warn flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold">
-        <Icon name="signal" className="h-3.5 w-3.5" /> GPS signal lost · last seen {relativeTime(data?.lastSeen)}
+        <Icon name="signal" className="h-3.5 w-3.5" />
+        GPS signal lost · last seen {relativeTime(data?.lastSeen)}
       </div>
     );
   }
-  if (gps.hasFix && !gps.isTrusted) {
+
+  if (gps?.hasFix && !gps.isTrusted) {
     return (
       <div className="chip-warn flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold">
-        <Icon name="signal" className="h-3.5 w-3.5" /> GPS too weak to plot
-        {typeof gps.accuracy === 'number' && ` (±${Math.round(gps.accuracy)} m)`}
+        <Icon name="signal" className="h-3.5 w-3.5" />
+        GPS too weak to plot
+        {typeof gps.accuracy === 'number' &&
+          ` (±${Math.round(gps.accuracy)} m)`}
       </div>
     );
   }
+
   return (
     <div className="chip-muted flex items-center gap-2 rounded-xl px-3 py-2 text-xs font-bold">
-      <Spinner className="h-3 w-3" /> Waiting for the driver's GPS…
+      <Spinner className="h-3 w-3" />
+      Waiting for the driver's GPS…
     </div>
   );
 }
 
-// ─── Bottom sheet (same behaviour as the dispatcher page) ────────────────────
+// ─── Bottom sheet ────────────────────────────────────────────────────────────
 
-function Sheet({ open, onClose, title, subtitle, footer, dock = false, children }) {
+function Sheet({
+  open,
+  onClose,
+  title,
+  subtitle,
+  footer,
+  dock = false,
+  children,
+}) {
   const [dy, setDy] = useState(0);
   const [dragging, setDragging] = useState(false);
   const startY = useRef(0);
 
-  useEffect(() => { if (open) setDy(0); }, [open]);
+  useEffect(() => {
+    if (open) setDy(0);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return undefined;
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+
+    const onKey = (event) => {
+      if (event.key === 'Escape') onClose();
+    };
+
     document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
+
+    return () => {
+      document.removeEventListener('keydown', onKey);
+    };
   }, [open, onClose]);
 
   if (!open) return null;
 
-  const onPointerDown = (e) => {
-    startY.current = e.clientY;
+  const onPointerDown = (event) => {
+    startY.current = event.clientY;
     setDragging(true);
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    event.currentTarget.setPointerCapture?.(event.pointerId);
   };
-  const onPointerMove = (e) => { if (dragging) setDy(Math.max(0, e.clientY - startY.current)); };
+
+  const onPointerMove = (event) => {
+    if (dragging) {
+      setDy(Math.max(0, event.clientY - startY.current));
+    }
+  };
+
   const onPointerUp = () => {
     if (!dragging) return;
+
     setDragging(false);
-    if (dy > 110) onClose(); else setDy(0);
+
+    if (dy > 110) onClose();
+    else setDy(0);
   };
 
   return (
-    <div role="dialog" aria-modal={!dock} aria-label={title}
-      className={`sheet-scrim fixed inset-0 z-50 flex items-end justify-center md:items-center md:p-4 ${dock ? 'sheet-dock-wrap' : ''}`}
-      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="sheet-panel flex w-full min-w-0 flex-col rounded-t-2xl md:max-w-md md:rounded-2xl"
-        style={{ transform: dy ? `translateY(${dy}px)` : undefined, transition: dragging ? 'none' : 'transform .2s ease-out' }}>
-        <div className="sheet-handle flex justify-center py-3 md:hidden" onPointerDown={onPointerDown} onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp} onPointerCancel={onPointerUp}>
+    <div
+      role="dialog"
+      aria-modal={!dock}
+      aria-label={title}
+      className={`sheet-scrim fixed inset-0 z-50 flex items-end justify-center md:items-center md:p-4 ${
+        dock ? 'sheet-dock-wrap' : ''
+      }`}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        className="sheet-panel flex w-full min-w-0 flex-col rounded-t-2xl md:max-w-md md:rounded-2xl"
+        style={{
+          transform: dy ? `translateY(${dy}px)` : undefined,
+          transition: dragging
+            ? 'none'
+            : 'transform .2s ease-out',
+        }}
+      >
+        <div
+          className="sheet-handle flex justify-center py-3 md:hidden"
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+        >
           <span className="sheet-bar h-1.5 w-10 rounded-full" />
         </div>
+
         <div className="flex items-start justify-between gap-3 px-4 pb-3 md:p-5 md:pb-3">
           <div className="min-w-0">
-            <h2 className="truncate text-xl font-extrabold tracking-tight">{title}</h2>
-            {subtitle && <div className="c-muted truncate text-sm font-medium">{subtitle}</div>}
+            <h2 className="truncate text-xl font-extrabold tracking-tight">
+              {title}
+            </h2>
+            {subtitle && (
+              <div className="c-muted text-sm font-medium">
+                {subtitle}
+              </div>
+            )}
           </div>
-          <Btn variant="ghost" size="icon" onClick={onClose} aria-label="Close" className="-mr-2 shrink-0"><Icon name="x" /></Btn>
+
+          <Btn
+            variant="ghost"
+            size="icon"
+            onClick={onClose}
+            aria-label="Close"
+            className="-mr-2 shrink-0"
+          >
+            <Icon name="x" />
+          </Btn>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 md:px-5">{children}</div>
-        {footer && <div className="ui-line sheet-safe border-t px-4 pt-3 md:px-5">{footer}</div>}
+
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 md:px-5">
+          {children}
+        </div>
+
+        {footer && (
+          <div className="ui-line sheet-safe border-t px-4 pt-3 md:px-5">
+            {footer}
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
-// ─── List rows ───────────────────────────────────────────────────────────────
+// ─── Van list row ────────────────────────────────────────────────────────────
 
-function VanRow({ trip, onOpen, trailing, footer, subtitle }) {
+function VanRow({ trip, onOpen, trailing, subtitle }) {
   const town = townOf(trip);
+
   return (
     <li>
-      <button type="button" onClick={() => onOpen(trip.id)} aria-label={`Open ${trip.van?.plateNumber ?? 'van'}`}
-        className="ui-row flex min-h-[68px] w-full items-center gap-3 px-4 py-3 text-left">
+      <button
+        type="button"
+        onClick={() => onOpen(trip.id)}
+        aria-label={`Open ${trip.van?.plateNumber ?? 'van'}`}
+        className="ui-row flex min-h-[68px] w-full items-center gap-3 px-4 py-3 text-left"
+      >
         <VanAvatar color={town.color} />
+
         <span className="min-w-0 flex-1">
-          <span className="block truncate font-bold">{trip.van?.plateNumber ?? 'Unknown plate'}</span>
+          <span className="block truncate font-bold">
+            {trip.van?.plateNumber ?? 'Unknown plate'}
+          </span>
+
           <span className="c-muted block truncate text-sm font-medium">
             <TownTag town={town} />
-            {queueNameOf(trip) && getDirection(trip) === 'RETURN' ? ` · ${queueNameOf(trip)}` : ''}
+            {getDirection(trip) === 'RETURN' &&
+              trip.van?.cooperative?.name &&
+              ` · ${trip.van.cooperative.name}`}
           </span>
-          <span className="c-muted block truncate text-xs font-medium">{subtitle ?? tripDirectionText(trip)}</span>
+
+          <span className="c-muted block truncate text-xs font-medium">
+            {subtitle ?? tripDirectionText(trip)}
+          </span>
         </span>
+
         {trailing}
         <Icon name="chevron" className="c-muted h-4 w-4 shrink-0" />
       </button>
-      {footer && <div className="px-4 pb-3">{footer}</div>}
     </li>
   );
 }
 
 // ─── Map helpers ─────────────────────────────────────────────────────────────
-// On phones the map is hidden while the list tab is active. Leaflet measures its
-// container on mount, so it must re-measure when the tab is revealed.
 
 function MapInvalidator({ active }) {
   const map = useMap();
+
   useEffect(() => {
     if (!active) return undefined;
-    const t = setTimeout(() => map.invalidateSize(), 60);
-    return () => clearTimeout(t);
+
+    const timer = setTimeout(() => {
+      map.invalidateSize();
+    }, 60);
+
+    return () => clearTimeout(timer);
   }, [active, map]);
+
   return null;
 }
 
 function MapBoundsFitter({ positions, active }) {
   const map = useMap();
   const fittedRef = useRef(false);
+
   useEffect(() => {
-    if (!active || fittedRef.current || !positions.length) return undefined;
-    const t = setTimeout(() => {
+    if (!active || fittedRef.current || !positions.length) {
+      return undefined;
+    }
+
+    const timer = setTimeout(() => {
       try {
         map.invalidateSize();
-        map.fitBounds(L.latLngBounds([VIRAC_HUB, ...positions]), { padding: [50, 50], maxZoom: 13 });
+        map.fitBounds(
+          L.latLngBounds([VIRAC_HUB, ...positions]),
+          {
+            padding: [50, 50],
+            maxZoom: 13,
+          },
+        );
         fittedRef.current = true;
-      } catch { /* ignore malformed coords */ }
+      } catch {
+        // Ignore malformed coordinates.
+      }
     }, 100);
-    return () => clearTimeout(t);
+
+    return () => clearTimeout(timer);
   }, [map, positions, active]);
+
   return null;
 }
 
-// On selection: pan to the van, then fit its road route once it has loaded.
-function SelectionFocus({ tripId, position, routeCoords, active }) {
+function SelectionFocus({
+  tripId,
+  position,
+  routeCoords,
+  active,
+}) {
   const map = useMap();
   const stateRef = useRef({ tripId: null, fitted: false });
+  const positionLat = position?.[0] ?? null;
+  const positionLng = position?.[1] ?? null;
+
   useEffect(() => {
-    if (!tripId) { stateRef.current = { tripId: null, fitted: false }; return undefined; }
+    if (!tripId) {
+      stateRef.current = {
+        tripId: null,
+        fitted: false,
+      };
+      return undefined;
+    }
+
     if (!active) return undefined;
-    const t = setTimeout(() => {
+
+    const timer = setTimeout(() => {
       if (stateRef.current.tripId !== tripId) {
-        stateRef.current = { tripId, fitted: false };
-        if (position) map.panTo(position, { animate: true, duration: 0.6 });
+        stateRef.current = {
+          tripId,
+          fitted: false,
+        };
+
+        if (positionLat != null && positionLng != null) {
+          map.panTo(
+            [positionLat, positionLng],
+            { animate: true, duration: 0.6 },
+          );
+        }
       }
+
       if (!stateRef.current.fitted && routeCoords.length > 1) {
         try {
-          map.fitBounds(L.latLngBounds(routeCoords), { padding: [50, 50], maxZoom: 14, animate: true });
+          map.fitBounds(L.latLngBounds(routeCoords), {
+            padding: [50, 50],
+            maxZoom: 14,
+            animate: true,
+          });
           stateRef.current.fitted = true;
-        } catch { /* ignore */ }
+        } catch {
+          // Ignore malformed route geometry.
+        }
       }
     }, 120);
-    return () => clearTimeout(t);
-  }, [map, tripId, position, routeCoords, active]);
+
+    return () => clearTimeout(timer);
+  }, [
+    map,
+    tripId,
+    positionLat,
+    positionLng,
+    routeCoords,
+    active,
+  ]);
+
   return null;
 }
 
 async function fetchOsrmRoute(startCoords, endCoords, signal) {
   const [startLat, startLng] = startCoords;
   const [endLat, endLng] = endCoords;
-  const url = `${OSRM_BASE_URL}/${startLng},${startLat};${endLng},${endLat}?overview=full&geometries=geojson&steps=false`;
-  const res = await fetch(url, { signal });
-  if (!res.ok) throw new Error(`OSRM request failed (${res.status})`);
-  const data = await res.json();
+
+  const url =
+    `${OSRM_BASE_URL}/` +
+    `${startLng},${startLat};${endLng},${endLat}` +
+    '?overview=full&geometries=geojson&steps=false';
+
+  const response = await fetch(url, { signal });
+
+  if (!response.ok) {
+    throw new Error(`OSRM request failed (${response.status})`);
+  }
+
+  const data = await response.json();
   const route = data?.routes?.[0];
-  if (!route?.geometry?.coordinates?.length) return null;
+
+  if (!route?.geometry?.coordinates?.length) {
+    return null;
+  }
+
   return {
-    coords: route.geometry.coordinates.map(([lng, lat]) => [lat, lng]),
+    coords: route.geometry.coordinates.map(
+      ([lng, lat]) => [lat, lng],
+    ),
     distanceMeters: route.distance ?? null,
     durationSeconds: route.duration ?? null,
   };
@@ -776,24 +1357,52 @@ async function fetchOsrmRoute(startCoords, endCoords, signal) {
 
 function BottomNav({ tab, onChange, counts }) {
   return (
-    <nav className="ui-nav fixed inset-x-0 bottom-0 z-40 lg:hidden" aria-label="Public views">
+    <nav
+      className="ui-nav fixed inset-x-0 bottom-0 z-40 lg:hidden"
+      aria-label="Public views"
+    >
       <ul className="mx-auto grid max-w-lg grid-cols-2">
-        {TABS.map((t) => {
-          const on = tab === t.id;
-          const count = counts[t.id];
+        {TABS.map((item) => {
+          const active = tab === item.id;
+          const count = counts[item.id] ?? 0;
+
           return (
-            <li key={t.id}>
-              <button type="button" onClick={() => onChange(t.id)} aria-current={on ? 'page' : undefined}
-                className={`relative flex min-h-[58px] w-full flex-col items-center justify-center gap-0.5 text-[11px] font-bold ${on ? 'c-primary' : 'c-muted'}`}>
-                {on && <span className="absolute top-0 h-[3px] w-10 rounded-b-full" style={{ background: 'var(--primary)' }} />}
+            <li key={item.id}>
+              <button
+                type="button"
+                onClick={() => onChange(item.id)}
+                aria-current={active ? 'page' : undefined}
+                className={`relative flex min-h-[58px] w-full flex-col items-center justify-center gap-0.5 text-[11px] font-bold ${
+                  active ? 'c-primary' : 'c-muted'
+                }`}
+              >
+                {active && (
+                  <span
+                    className="absolute top-0 h-[3px] w-10 rounded-b-full"
+                    style={{ background: 'var(--primary)' }}
+                  />
+                )}
+
                 <span className="relative">
-                  <Icon name={t.icon} className="h-6 w-6" />
+                  <Icon name={item.icon} className="h-6 w-6" />
                   {count > 0 && (
-                    <span className="num absolute -right-3 -top-1.5 flex h-4 min-w-[1rem] items-center justify-center rounded-full px-1 text-[10px]"
-                      style={{ background: on ? 'var(--primary)' : 'var(--muted)', color: on ? 'var(--on-primary)' : 'var(--surface)' }}>{count}</span>
+                    <span
+                      className="num absolute -right-3 -top-1.5 flex h-4 min-w-[1rem] items-center justify-center rounded-full px-1 text-[10px]"
+                      style={{
+                        background: active
+                          ? 'var(--primary)'
+                          : 'var(--muted)',
+                        color: active
+                          ? 'var(--on-primary)'
+                          : 'var(--surface)',
+                      }}
+                    >
+                      {count}
+                    </span>
                   )}
                 </span>
-                {t.label}
+
+                {item.label}
               </button>
             </li>
           );
@@ -803,401 +1412,1154 @@ function BottomNav({ tab, onChange, counts }) {
   );
 }
 
-// ─── Component ───────────────────────────────────────────────────────────────
+// ─── Main commuter page ──────────────────────────────────────────────────────
 
 export default function PublicTracking() {
   const navigate = useNavigate();
   const [theme, toggleTheme] = useTheme();
   const isDesktop = useIsDesktop();
 
-  const [activeTrips, setActiveTrips]     = useState([]);
-  const [liveData, setLiveData]           = useState({});
-  const [loading, setLoading]             = useState(true);
-  const [error, setError]                 = useState('');
-  const [reloadToken, setReloadToken]     = useState(0);
-  const [socketStatus, setSocketStatus]   = useState('connecting');
-  const [, setTick]                       = useState(0);
-  const [liveEtas, setLiveEtas]           = useState({});
+  // Includes active trips and completed trips returned for today's Manila date.
+  const [trips, setTrips] = useState([]);
+  const [liveData, setLiveData] = useState({});
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [reloadToken, setReloadToken] = useState(0);
+  const [socketStatus, setSocketStatus] = useState('connecting');
+  const [, setTick] = useState(0);
+  const [liveEtas, setLiveEtas] = useState({});
   const [selectedRoute, setSelectedRoute] = useState(EMPTY_ROUTE);
 
-  const [activeTab, setActiveTab]           = useState('vans');
-  const [townFilter, setTownFilter]         = useState(null);
-  const [sheetTripId, setSheetTripId]       = useState(null);
+  const [activeTab, setActiveTab] = useState('vans');
+  const [townFilter, setTownFilter] = useState(null);
+  const [sheetTripId, setSheetTripId] = useState(null);
   const [selectedTripId, setSelectedTripId] = useState(null);
 
   const selectedTripIdRef = useRef(selectedTripId);
-  const activeTripsRef    = useRef(activeTrips);
-  const routeStartRef     = useRef({ tripId: null, direction: null, start: null });
-  const routeAbortRef     = useRef(null);
-  const mapRef            = useRef(null);
-  useEffect(() => { selectedTripIdRef.current = selectedTripId; }, [selectedTripId]);
-  useEffect(() => { activeTripsRef.current = activeTrips; }, [activeTrips]);
+  const tripsRef = useRef(trips);
+  const routeStartRef = useRef({
+    tripId: null,
+    direction: null,
+    start: null,
+  });
+  const routeAbortRef = useRef(null);
+  const mapRef = useRef(null);
+
+  useEffect(() => {
+    selectedTripIdRef.current = selectedTripId;
+  }, [selectedTripId]);
+
+  useEffect(() => {
+    tripsRef.current = trips;
+  }, [trips]);
 
   const mapVisible = activeTab === 'map' || isDesktop;
 
-  // ── HTTP fetch seeds liveData so markers appear without waiting for a socket push ──
-  const fetchActiveTrips = useCallback(async (signal) => {
+  // ── Fetch the API snapshot ─────────────────────────────────────────────────
+
+  const fetchTrips = useCallback(async (signal, { silent = true } = {}) => {
     try {
-      const res = await apiClient.get('/trips/live', { signal });
-      const trips = Array.isArray(res.data) ? res.data : [];
-      setActiveTrips(trips);
-      setLiveData((prev) => {
-        const next = { ...prev };
-        for (const trip of trips) {
+      const response = await apiClient.get(
+        '/trips/live',
+        { signal },
+      );
+
+      const list = Array.isArray(response.data)
+        ? response.data
+        : [];
+
+      // The API is authoritative for seat counts and trip status.
+      setTrips(list);
+
+      const ids = new Set(list.map((trip) => trip.id));
+
+      setLiveData((previous) => {
+        const next = {};
+
+        // Keep recent accepted GPS fixes only for trips still returned by API.
+        for (const [tripId, fix] of Object.entries(previous)) {
+          if (ids.has(tripId)) next[tripId] = fix;
+        }
+
+        for (const trip of list) {
           const fix = normaliseFix(trip.liveLocation);
           if (!fix) continue;
+
           const existing = next[trip.id];
-          if (!existing || (fix.lastSeen ?? 0) > (existing.lastSeen ?? 0)) {
-            next[trip.id] = { ...fix, availableSeats: existing?.availableSeats, totalSeats: existing?.totalSeats };
+          if (
+            !existing ||
+            fix.lastSeen >= (existing.lastSeen ?? 0)
+          ) {
+            next[trip.id] = fix;
           }
+        }
+
+        return next;
+      });
+
+      // Remove ETAs for trips no longer present in the API snapshot.
+      setLiveEtas((previous) => {
+        const next = {};
+        for (const [tripId, eta] of Object.entries(previous)) {
+          if (ids.has(tripId)) next[tripId] = eta;
         }
         return next;
       });
+
       setError('');
+      return list;
     } catch (err) {
-      if (err?.name === 'CanceledError' || err?.code === 'ERR_CANCELED') return;
-      setError('Unable to load live tracking data. Check your connection.');
-      console.error('[PublicTracking] fetchActiveTrips failed', err);
+      if (
+        err?.name === 'CanceledError' ||
+        err?.code === 'ERR_CANCELED'
+      ) {
+        return null;
+      }
+
+      setError(
+        'Unable to load live tracking data. Check your connection.',
+      );
+
+      console.error(
+        '[PublicTracking] fetchTrips failed',
+        err,
+      );
+
+      if (!silent && tripsRef.current.length === 0) {
+        setTrips([]);
+      }
+
+      return null;
     }
   }, []);
 
-  // ── Socket lifecycle ──
+  // ── Socket lifecycle ───────────────────────────────────────────────────────
+
   useEffect(() => {
     const controller = new AbortController();
-    setLoading(true);
-    fetchActiveTrips(controller.signal).finally(() => setLoading(false));
+    let mounted = true;
 
-    const onConnect = () => { setSocketStatus('connected'); socket.emit('subscribe_to_map'); };
-    const onDisconnect = () => setSocketStatus('disconnected');
+    setLoading(true);
+
+    fetchTrips(controller.signal, { silent: false }).finally(() => {
+      if (mounted) setLoading(false);
+    });
+
+    const onConnect = () => {
+      setSocketStatus('connected');
+      socket.emit('subscribe_to_map');
+      // Reconcile any status or seat events missed while disconnected.
+      fetchTrips(undefined, { silent: true });
+    };
+
+    const onDisconnect = () => {
+      setSocketStatus('disconnected');
+    };
+
+    const onConnectError = (connectError) => {
+      setSocketStatus('disconnected');
+      console.warn(
+        '[PublicTracking] socket connection failed:',
+        connectError?.message,
+      );
+    };
 
     const onInitialLocations = (payload = []) => {
       if (!Array.isArray(payload)) return;
-      setLiveData((prev) => {
-        const next = { ...prev };
+
+      setLiveData((previous) => {
+        const next = { ...previous };
+
         for (const pair of payload) {
           if (!Array.isArray(pair) || pair.length < 2) continue;
+
           const [tripId, raw] = pair;
+          if (typeof tripId !== 'string') continue;
+
           const fix = normaliseFix(raw);
           if (!fix) continue;
+
           const existing = next[tripId];
-          if (!existing || (fix.lastSeen ?? 0) > (existing.lastSeen ?? 0)) {
-            next[tripId] = { ...fix, availableSeats: existing?.availableSeats, totalSeats: existing?.totalSeats };
+
+          if (
+            !existing ||
+            fix.lastSeen >= (existing.lastSeen ?? 0)
+          ) {
+            next[tripId] = fix;
           }
         }
+
         return next;
       });
     };
 
-    // Only the server's ACCEPTED fixes arrive here, with the device's own fix time.
     const onVanMoved = (data) => {
       if (!data?.tripId) return;
+
       const fix = normaliseFix(data);
       if (!fix) return;
-      setLiveData((prev) => ({ ...prev, [data.tripId]: { ...(prev[data.tripId] ?? {}), ...fix } }));
+
+      setLiveData((previous) => {
+        const existing = previous[data.tripId];
+
+        if (
+          existing &&
+          fix.lastSeen < (existing.lastSeen ?? 0)
+        ) {
+          return previous;
+        }
+
+        return {
+          ...previous,
+          [data.tripId]: fix,
+        };
+      });
     };
 
-    const onSeatUpdate = (data) => {
-      if (!data?.tripId || typeof data.availableSeats !== 'number') return;
-      setLiveData((prev) => ({
-        ...prev,
-        [data.tripId]: { ...(prev[data.tripId] ?? {}), availableSeats: data.availableSeats, totalSeats: data.totalSeats },
-      }));
-    };
-
-    const dropTrip = (tripId) => {
-      setLiveData((prev) => { if (!(tripId in prev)) return prev; const n = { ...prev }; delete n[tripId]; return n; });
-      setLiveEtas((prev) => { if (!(tripId in prev)) return prev; const n = { ...prev }; delete n[tripId]; return n; });
-      if (selectedTripIdRef.current === tripId) setSelectedTripId(null);
-      setSheetTripId((cur) => (cur === tripId ? null : cur));
-    };
-
-    const onTripStatusChanged = ({ tripId, trip } = {}) => {
-      if (!tripId) return;
-      const finished = trip?.status === 'COMPLETED' || trip?.status === 'CANCELLED';
-
-      // A new leg starts with a fresh ETA, so drop the old one.
-      const before = activeTripsRef.current.find((t) => t.id === tripId);
-      if (before && trip?.direction && before.direction !== trip.direction) {
-        setLiveEtas((prev) => { const n = { ...prev }; delete n[tripId]; return n; });
+    // Seat changes are sent only by the backend after the database update.
+    // Update the trip object, not the GPS object, so a GPS refresh cannot
+    // accidentally overwrite the current seat count.
+    const onSeatUpdate = (data = {}) => {
+      if (
+        typeof data.tripId !== 'string' ||
+        typeof data.availableSeats !== 'number'
+      ) {
+        return;
       }
 
-      setActiveTrips((prev) => {
-        if (finished) return prev.filter((t) => t.id !== tripId);
-        if (prev.some((t) => t.id === tripId)) return prev.map((t) => (t.id === tripId ? { ...t, ...trip } : t));
-        return trip ? [...prev, trip] : prev;
+      setTrips((previous) =>
+        previous.map((trip) => {
+          if (trip.id !== data.tripId) return trip;
+
+          const totalSeats =
+            typeof data.totalSeats === 'number'
+              ? data.totalSeats
+              : trip.totalSeats ?? trip.van?.capacity ?? null;
+
+          return {
+            ...trip,
+            availableSeats: data.availableSeats,
+            ...(totalSeats != null ? { totalSeats } : {}),
+          };
+        }),
+      );
+    };
+
+    const clearTripLiveState = (tripId) => {
+      setLiveData((previous) => {
+        if (!(tripId in previous)) return previous;
+
+        const next = { ...previous };
+        delete next[tripId];
+        return next;
       });
-      if (finished) dropTrip(tripId);
+
+      setLiveEtas((previous) => {
+        if (!(tripId in previous)) return previous;
+
+        const next = { ...previous };
+        delete next[tripId];
+        return next;
+      });
+
+      if (selectedTripIdRef.current === tripId) {
+        setSelectedTripId(null);
+      }
+
+      setSheetTripId((current) =>
+        current === tripId ? null : current,
+      );
     };
 
-    const onTripDispatched = ({ trip } = {}) => {
-      if (!trip?.id) return;
-      setActiveTrips((prev) => (prev.some((t) => t.id === trip.id) ? prev : [...prev, trip]));
+    const onTripStatusChanged = ({
+      tripId,
+      status,
+      trip: updatedTrip,
+    } = {}) => {
+      const id = tripId ?? updatedTrip?.id;
+      if (!id) return;
+
+      const previousTrip = tripsRef.current.find(
+        (item) => item.id === id,
+      );
+
+      const nextStatus =
+        updatedTrip?.status ?? status ?? previousTrip?.status;
+
+      if (nextStatus === 'CANCELLED') {
+        setTrips((previous) =>
+          previous.filter((item) => item.id !== id),
+        );
+        clearTripLiveState(id);
+        return;
+      }
+
+      if (!updatedTrip && !previousTrip) {
+        fetchTrips(undefined, { silent: true });
+        return;
+      }
+
+      const mergedTrip = updatedTrip
+        ? {
+            ...(previousTrip ?? {}),
+            ...updatedTrip,
+            id,
+            van: {
+              ...(previousTrip?.van ?? {}),
+              ...(updatedTrip.van ?? {}),
+            },
+            route: {
+              ...(previousTrip?.route ?? {}),
+              ...(updatedTrip.route ?? {}),
+            },
+          }
+        : {
+            ...previousTrip,
+            status: nextStatus,
+          };
+
+      if (nextStatus === 'COMPLETED') {
+        mergedTrip.status = 'COMPLETED';
+        clearTripLiveState(id);
+      }
+
+      const directionChanged =
+        previousTrip &&
+        mergedTrip.direction &&
+        previousTrip.direction !== mergedTrip.direction;
+
+      if (directionChanged) {
+        setLiveEtas((previous) => {
+          const next = { ...previous };
+          delete next[id];
+          return next;
+        });
+      }
+
+      setTrips((previous) => {
+        const exists = previous.some((item) => item.id === id);
+
+        if (exists) {
+          return previous.map((item) =>
+            item.id === id ? mergedTrip : item,
+          );
+        }
+
+        return [mergedTrip, ...previous];
+      });
     };
 
-    const onTripRemoved = ({ tripId } = {}) => {
-      if (!tripId) return;
-      setActiveTrips((prev) => prev.filter((t) => t.id !== tripId));
-      dropTrip(tripId);
+    const onTripDispatched = ({ trip: newTrip } = {}) => {
+      if (!newTrip?.id) return;
+
+      setTrips((previous) => {
+        if (previous.some((item) => item.id === newTrip.id)) {
+          return previous.map((item) =>
+            item.id === newTrip.id
+              ? { ...item, ...newTrip }
+              : item,
+          );
+        }
+
+        return [newTrip, ...previous];
+      });
     };
 
     const onEtaUpdate = ({ tripId, eta, delayMinutes } = {}) => {
-      if (!tripId || !eta) return;
-      setLiveEtas((prev) => ({ ...prev, [tripId]: { eta, delayMinutes: delayMinutes ?? 0 } }));
+      if (
+        typeof tripId !== 'string' ||
+        typeof eta !== 'string' ||
+        !Number.isFinite(Date.parse(eta))
+      ) {
+        return;
+      }
+
+      setLiveEtas((previous) => ({
+        ...previous,
+        [tripId]: {
+          eta,
+          delayMinutes:
+            typeof delayMinutes === 'number'
+              ? Math.max(0, delayMinutes)
+              : 0,
+        },
+      }));
     };
 
-    socket.connect();
-    socket.emit('subscribe_to_map');
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
+    socket.on('connect_error', onConnectError);
     socket.on('initial_locations', onInitialLocations);
     socket.on('van_moved', onVanMoved);
     socket.on('seat_update_broadcast', onSeatUpdate);
     socket.on('trip_status_changed', onTripStatusChanged);
     socket.on('trip_dispatched', onTripDispatched);
-    socket.on('trip_removed', onTripRemoved);
     socket.on('eta_update', onEtaUpdate);
 
+    socket.connect();
+
+    if (socket.connected) {
+      onConnect();
+    }
+
     return () => {
+      mounted = false;
       controller.abort();
+
       socket.off('connect', onConnect);
       socket.off('disconnect', onDisconnect);
+      socket.off('connect_error', onConnectError);
       socket.off('initial_locations', onInitialLocations);
       socket.off('van_moved', onVanMoved);
       socket.off('seat_update_broadcast', onSeatUpdate);
       socket.off('trip_status_changed', onTripStatusChanged);
       socket.off('trip_dispatched', onTripDispatched);
-      socket.off('trip_removed', onTripRemoved);
       socket.off('eta_update', onEtaUpdate);
-      socket.disconnect();
+
+      // Do not disconnect the shared socket here. Other authenticated pages
+      // may have listeners on the same singleton in the current browser tab.
     };
-  }, [fetchActiveTrips, reloadToken]);
+  }, [fetchTrips, reloadToken]);
 
-  // Poll fallback in case the socket drops silently.
+  // Polling is the recovery path if a socket event is missed or unavailable.
   useEffect(() => {
-    const id = setInterval(() => fetchActiveTrips(new AbortController().signal), REFETCH_INTERVAL_MS);
-    return () => clearInterval(id);
-  }, [fetchActiveTrips]);
+    let controller = null;
 
-  // Re-render so relative-time labels stay fresh.
+    const id = setInterval(() => {
+      controller?.abort();
+      controller = new AbortController();
+      fetchTrips(controller.signal, { silent: true });
+    }, REFETCH_INTERVAL_MS);
+
+    return () => {
+      clearInterval(id);
+      controller?.abort();
+    };
+  }, [fetchTrips]);
+
+  // Refresh relative-time labels periodically.
   useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 15_000);
+    const id = setInterval(() => {
+      setTick((value) => value + 1);
+    }, 15_000);
+
     return () => clearInterval(id);
   }, []);
 
-  // ── Town filter ──
+  // ── Active and completed lists ────────────────────────────────────────────
+
+  const activeTrips = useMemo(
+    () => trips.filter((trip) =>
+      !['COMPLETED', 'CANCELLED'].includes(trip.status),
+    ),
+    [trips],
+  );
+
+  // The backend already scopes these completed records to today's Manila date.
+  // Do not filter by the browser's local timezone here.
+  const completedTrips = useMemo(
+    () =>
+      trips
+        .filter((trip) => trip.status === 'COMPLETED')
+        .sort(
+          (a, b) =>
+            new Date(b.actualArrival ?? b.actualDeparture ?? b.scheduledTime ?? 0) -
+            new Date(a.actualArrival ?? a.actualDeparture ?? a.scheduledTime ?? 0),
+        ),
+    [trips],
+  );
+
+  // ── Town filter ───────────────────────────────────────────────────────────
+
   const townChips = useMemo(() => {
     const map = new Map();
-    for (const trip of activeTrips) {
-      const t = townOf(trip);
-      if (!map.has(t.key)) map.set(t.key, { ...t, count: 0 });
-      map.get(t.key).count += 1;
+
+    for (const trip of [...activeTrips, ...completedTrips]) {
+      const town = townOf(trip);
+
+      if (!map.has(town.key)) {
+        map.set(town.key, {
+          ...town,
+          count: 0,
+        });
+      }
+
+      map.get(town.key).count += 1;
     }
-    return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [activeTrips]);
 
-  // If the filtered town has no vans any more, fall back to showing everything.
-  const effectiveFilter = townFilter && townChips.some((t) => t.key === townFilter) ? townFilter : null;
+    return Array.from(map.values()).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+  }, [activeTrips, completedTrips]);
 
-  const visibleTrips = useMemo(
-    () => (effectiveFilter ? activeTrips.filter((t) => townOf(t).key === effectiveFilter) : activeTrips),
-    [activeTrips, effectiveFilter],
+  const effectiveFilter =
+    townFilter && townChips.some((town) => town.key === townFilter)
+      ? townFilter
+      : null;
+
+  const matchesTown = useCallback(
+    (trip) =>
+      !effectiveFilter || townOf(trip).key === effectiveFilter,
+    [effectiveFilter],
   );
 
-  // ── Derived lists ──
-  const boardingTrips = useMemo(() => visibleTrips.filter((t) => BOARDING_STATUSES.includes(t.status)), [visibleTrips]);
-  const drivingTrips  = useMemo(() => visibleTrips.filter((t) => DRIVING_STATUSES.includes(t.status)), [visibleTrips]);
-  const mapTrips      = useMemo(() => visibleTrips.filter((t) => MAP_VISIBLE_STATUSES.includes(t.status)), [visibleTrips]);
-
-  const queuedTrips = useMemo(
-    () => visibleTrips
-      .filter((t) => QUEUED_STATUSES.includes(t.status))
-      .sort((a, b) => new Date(a.actualArrival ?? a.scheduledTime ?? 0) - new Date(b.actualArrival ?? b.scheduledTime ?? 0)),
-    [visibleTrips],
+  const visibleActiveTrips = useMemo(
+    () => activeTrips.filter(matchesTown),
+    [activeTrips, matchesTown],
   );
 
-  // Vans scanned in but not yet put in a queue, and the per-cooperative queues.
-  const pendingTrips = useMemo(() => queuedTrips.filter(isPendingQueue), [queuedTrips]);
+  const visibleCompletedTrips = useMemo(
+    () => completedTrips.filter(matchesTown),
+    [completedTrips, matchesTown],
+  );
 
-  const queueLanes = useMemo(() => {
-    const lanes = new Map();
-    for (const trip of queuedTrips) {
-      if (isPendingQueue(trip)) continue;
-      const key = queueIdOf(trip) ?? 'unassigned';
-      if (!lanes.has(key)) lanes.set(key, { key, name: queueNameOf(trip) ?? 'Terminal queue', trips: [], boardingNow: [] });
-      lanes.get(key).trips.push(trip);
-    }
-    // Who is boarding right now at each queue's terminal slot.
-    for (const trip of boardingTrips) {
-      if (getDirection(trip) !== 'RETURN') continue;
-      const lane = lanes.get(queueIdOf(trip) ?? 'unassigned');
-      if (lane) lane.boardingNow.push(trip);
-    }
-    return Array.from(lanes.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [queuedTrips, boardingTrips]);
+  // ── Sections ──────────────────────────────────────────────────────────────
 
-  // tripId → { position, size } within its own queue.
-  const queuePositions = useMemo(() => {
-    const m = new Map();
-    for (const lane of queueLanes) lane.trips.forEach((t, i) => m.set(t.id, { position: i + 1, size: lane.trips.length }));
-    return m;
-  }, [queueLanes]);
+  const boardingTrips = useMemo(
+    () =>
+      visibleActiveTrips.filter((trip) =>
+        BOARDING_STATUSES.includes(trip.status),
+      ),
+    [visibleActiveTrips],
+  );
 
-  const resolveTripPosition = useCallback((trip) => {
-    const data = liveData[trip.id];
-    const hasGps = typeof data?.lat === 'number' && typeof data?.lng === 'number';
-    const accuracy = typeof data?.accuracy === 'number' ? data.accuracy : null;
-    const isStale = Boolean(hasGps && data.lastSeen && Date.now() - data.lastSeen > GPS_STALE_THRESHOLD_MS);
-    const isTrusted = data?.positionTrusted !== false && (accuracy === null || accuracy <= UNUSABLE_ACCURACY_M);
-    const isLive = hasGps && !isStale && isTrusted;
+  const drivingTrips = useMemo(
+    () =>
+      visibleActiveTrips.filter((trip) =>
+        DRIVING_STATUSES.includes(trip.status),
+      ),
+    [visibleActiveTrips],
+  );
 
-    if (isLive) return { position: [data.lat, data.lng], hasFix: true, isStale: false, isTrusted, isLive, accuracy };
+  const legacyTerminalTrips = useMemo(
+    () =>
+      visibleActiveTrips.filter((trip) =>
+        LEGACY_TERMINAL_STATUSES.includes(trip.status),
+      ),
+    [visibleActiveTrips],
+  );
 
-    // No usable live fix: stationary vans still appear at their known location.
-    if (trip.status === 'BOARDING' || trip.status === 'QUEUED') {
-      const fallback = getTripEndpoints(trip).start;
-      if (fallback) return { position: fallback, hasFix: hasGps, isStale, isTrusted, isLive: false, accuracy };
-    }
-    return { position: null, hasFix: hasGps, isStale, isTrusted, isLive: false, accuracy };
-  }, [liveData]);
+  const mapTrips = useMemo(
+    () =>
+      visibleActiveTrips.filter((trip) =>
+        MAP_VISIBLE_STATUSES.includes(trip.status),
+      ),
+    [visibleActiveTrips],
+  );
 
-  // One marker per van that has a live fix (a driver's simultaneous trips share it).
-  // Vans waiting at the same known spot (e.g. the terminal) are fanned out so none hide another.
+  // ── Resolve live or fallback positions ────────────────────────────────────
+
+  const resolveTripPosition = useCallback(
+    (trip) => {
+      const data = liveData[trip.id];
+      const hasGps =
+        typeof data?.lat === 'number' &&
+        typeof data?.lng === 'number';
+
+      const accuracy =
+        typeof data?.accuracy === 'number'
+          ? data.accuracy
+          : null;
+
+      const isStale = Boolean(
+        hasGps &&
+        data.lastSeen &&
+        Date.now() - data.lastSeen > GPS_STALE_THRESHOLD_MS,
+      );
+
+      const isTrusted =
+        data?.positionTrusted !== false &&
+        (accuracy === null || accuracy <= UNUSABLE_ACCURACY_M);
+
+      const isLive = hasGps && !isStale && isTrusted;
+
+      if (isLive) {
+        return {
+          position: [data.lat, data.lng],
+          hasFix: true,
+          isStale: false,
+          isTrusted,
+          isLive: true,
+          accuracy,
+        };
+      }
+
+      // A van without a usable fix still appears at its known starting point
+      // while boarding or preparing to leave. Do not invent a location for a
+      // vehicle already travelling or for completed trips.
+      if (
+        trip.status === 'BOARDING' ||
+        trip.status === 'QUEUED' ||
+        trip.status === 'DEPARTING'
+      ) {
+        const fallback = getTripEndpoints(trip).start;
+
+        if (fallback) {
+          return {
+            position: fallback,
+            hasFix: hasGps,
+            isStale,
+            isTrusted,
+            isLive: false,
+            accuracy,
+          };
+        }
+      }
+
+      return {
+        position: null,
+        hasFix: hasGps,
+        isStale,
+        isTrusted,
+        isLive: false,
+        accuracy,
+      };
+    },
+    [liveData],
+  );
+
+  // One marker per van. The backend now enforces one unfinished trip per van;
+  // the grouping remains defensive for legacy records during migration.
   const markerGroups = useMemo(() => {
     const groups = new Map();
+
     for (const trip of mapTrips) {
-      const r = resolveTripPosition(trip);
-      if (!r.position) continue;
+      const resolved = resolveTripPosition(trip);
+      if (!resolved.position) continue;
+
       const vanKey = trip.van?.id ?? trip.vanId ?? trip.id;
-      const key = r.isLive ? `van:${vanKey}` : `trip:${trip.id}`;
-      if (!groups.has(key)) groups.set(key, { key, position: r.position, isLive: r.isLive, trips: [] });
+      const key = resolved.isLive
+        ? `van:${vanKey}`
+        : `trip:${trip.id}`;
+
+      if (!groups.has(key)) {
+        groups.set(key, {
+          key,
+          position: resolved.position,
+          isLive: resolved.isLive,
+          trips: [],
+        });
+      }
+
       groups.get(key).trips.push(trip);
     }
 
-    const list = Array.from(groups.values()).map((g) => {
+    const list = Array.from(groups.values()).map((group) => {
       const primary =
-        g.trips.find((t) => t.id === selectedTripId) ??
-        [...g.trips].sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))[0];
-      return { ...g, primary };
+        group.trips.find((trip) => trip.id === selectedTripId) ??
+        [...group.trips].sort(
+          (a, b) =>
+            STATUS_PRIORITY.indexOf(a.status) -
+            STATUS_PRIORITY.indexOf(b.status),
+        )[0];
+
+      return {
+        ...group,
+        primary,
+      };
     });
 
+    // Offset multiple non-live markers at the same fallback location so they
+    // remain selectable. Live vans are never artificially moved on the map.
     const stacks = new Map();
-    for (const g of list) {
-      if (g.isLive) continue;
-      const k = g.position.join(',');
-      if (!stacks.has(k)) stacks.set(k, []);
-      stacks.get(k).push(g);
+
+    for (const group of list) {
+      if (group.isLive) continue;
+
+      const key = group.position.join(',');
+      if (!stacks.has(key)) stacks.set(key, []);
+      stacks.get(key).push(group);
     }
+
     for (const stack of stacks.values()) {
       if (stack.length < 2) continue;
-      stack.sort((a, b) => String(a.primary.id).localeCompare(String(b.primary.id)));
-      stack.forEach((g, i) => {
-        const angle = (i / stack.length) * 2 * Math.PI;
-        const radius = 0.0007 * (1 + Math.floor(i / 8));
-        g.position = [g.position[0] + radius * Math.sin(angle), g.position[1] + radius * Math.cos(angle)];
+
+      stack.sort((a, b) =>
+        String(a.primary.id).localeCompare(String(b.primary.id)),
+      );
+
+      stack.forEach((group, index) => {
+        const angle = (index / stack.length) * 2 * Math.PI;
+        const radius = 0.0007 * (1 + Math.floor(index / 8));
+
+        group.position = [
+          group.position[0] + radius * Math.sin(angle),
+          group.position[1] + radius * Math.cos(angle),
+        ];
       });
     }
+
     return list;
   }, [mapTrips, resolveTripPosition, selectedTripId]);
 
-  const activeVanPositions = useMemo(() => markerGroups.map((g) => g.position), [markerGroups]);
+  const activeVanPositions = useMemo(
+    () => markerGroups.map((group) => group.position),
+    [markerGroups],
+  );
+
   const liveCount = useMemo(
-    () => activeTrips.filter((t) => resolveTripPosition(t).isLive).length,
+    () =>
+      activeTrips.filter((trip) =>
+        resolveTripPosition(trip).isLive,
+      ).length,
     [activeTrips, resolveTripPosition],
   );
 
-  const sheetTrip        = useMemo(() => activeTrips.find((t) => t.id === sheetTripId) ?? null, [activeTrips, sheetTripId]);
-  const selectedTrip     = useMemo(() => activeTrips.find((t) => t.id === selectedTripId) ?? null, [activeTrips, selectedTripId]);
-  const selectedLive     = selectedTripId ? liveData[selectedTripId] : null;
-  const selectedGps      = useMemo(() => (selectedTrip ? resolveTripPosition(selectedTrip) : null), [selectedTrip, resolveTripPosition]);
+  // ── Selected trip and details ─────────────────────────────────────────────
+
+  const sheetTrip = useMemo(
+    () => trips.find((trip) => trip.id === sheetTripId) ?? null,
+    [trips, sheetTripId],
+  );
+
+  const selectedTrip = useMemo(
+    () => trips.find((trip) => trip.id === selectedTripId) ?? null,
+    [trips, selectedTripId],
+  );
+
+  const selectedLive = selectedTripId
+    ? liveData[selectedTripId]
+    : null;
+
+  const selectedGps = useMemo(
+    () =>
+      selectedTrip
+        ? resolveTripPosition(selectedTrip)
+        : null,
+    [selectedTrip, resolveTripPosition],
+  );
+
   const selectedPosition = selectedGps?.position ?? null;
-  const selectedTown     = selectedTrip ? townOf(selectedTrip) : null;
+  const selectedTown = selectedTrip ? townOf(selectedTrip) : null;
 
-  const siblings = sheetTrip
-    ? activeTrips.filter((t) => t.id !== sheetTrip.id && (t.van?.id ?? t.vanId) === (sheetTrip.van?.id ?? sheetTrip.vanId))
-    : [];
+  // ── Road route for the selected active trip ────────────────────────────────
 
-  // ── Road route for the selected trip ──
-  // Depends only on stable primitives, and the in-flight request is only aborted
-  // when a NEW request starts, so small GPS updates never cancel a loading route.
   const selectedDirection = selectedTrip?.direction;
-  const selectedOrigin    = selectedTrip?.route?.origin;
-  const selectedDest      = selectedTrip?.route?.destination;
+  const selectedOrigin = selectedTrip?.route?.origin;
+  const selectedDestination = selectedTrip?.route?.destination;
+  const selectedStatus = selectedTrip?.status;
   const liveLat = selectedLive?.lat;
   const liveLng = selectedLive?.lng;
 
   useEffect(() => {
-    if (!selectedTripId || !selectedTrip) {
+    if (
+      !selectedTripId ||
+      !selectedTrip ||
+      selectedTrip.status === 'COMPLETED' ||
+      selectedTrip.status === 'CANCELLED'
+    ) {
       routeAbortRef.current?.abort();
-      routeStartRef.current = { tripId: null, direction: null, start: null };
+      routeStartRef.current = {
+        tripId: null,
+        direction: null,
+        start: null,
+      };
       setSelectedRoute(EMPTY_ROUTE);
-      return;
+      return undefined;
     }
 
     const endpoints = getTripEndpoints(selectedTrip);
-    const hasLive = Number.isFinite(liveLat) && Number.isFinite(liveLng);
-    const start = hasLive ? [liveLat, liveLng] : endpoints.start;
+    const hasLive =
+      Number.isFinite(liveLat) &&
+      Number.isFinite(liveLng);
+
+    const start = hasLive
+      ? [liveLat, liveLng]
+      : endpoints.start;
+
     const end = endpoints.end;
 
     if (!start || !end) {
-      setSelectedRoute({ ...EMPTY_ROUTE, tripId: selectedTripId, error: 'Route coordinates are unavailable.' });
-      return;
+      setSelectedRoute({
+        ...EMPTY_ROUTE,
+        tripId: selectedTripId,
+        error: 'Route coordinates are unavailable.',
+      });
+      return undefined;
     }
 
-    const prev = routeStartRef.current;
-    const sameRoute = prev.tripId === selectedTripId && prev.direction === selectedDirection;
-    const moved =
-      !prev.start ||
-      haversineMeters({ lat: prev.start[0], lng: prev.start[1] }, { lat: start[0], lng: start[1] }) > ROUTE_RECALC_DISTANCE_M;
-    if (sameRoute && !moved) return;
+    const previous = routeStartRef.current;
+    const sameRoute =
+      previous.tripId === selectedTripId &&
+      previous.direction === selectedDirection;
 
-    routeStartRef.current = { tripId: selectedTripId, direction: selectedDirection, start };
+    const moved =
+      !previous.start ||
+      haversineMeters(
+        {
+          lat: previous.start[0],
+          lng: previous.start[1],
+        },
+        {
+          lat: start[0],
+          lng: start[1],
+        },
+      ) > ROUTE_RECALC_DISTANCE_M;
+
+    if (sameRoute && !moved) return undefined;
+
+    routeStartRef.current = {
+      tripId: selectedTripId,
+      direction: selectedDirection,
+      start,
+    };
 
     routeAbortRef.current?.abort();
+
     const controller = new AbortController();
     routeAbortRef.current = controller;
 
-    setSelectedRoute((p) => (p.tripId === selectedTripId
-      ? { ...p, loading: true, error: '' }
-      : { ...EMPTY_ROUTE, tripId: selectedTripId, loading: true }));
+    setSelectedRoute((previousRoute) =>
+      previousRoute.tripId === selectedTripId
+        ? {
+            ...previousRoute,
+            loading: true,
+            error: '',
+          }
+        : {
+            ...EMPTY_ROUTE,
+            tripId: selectedTripId,
+            loading: true,
+          },
+    );
 
     fetchOsrmRoute(start, end, controller.signal)
       .then((route) => {
         if (controller.signal.aborted) return;
+
         if (!route) {
-          setSelectedRoute({ ...EMPTY_ROUTE, tripId: selectedTripId, error: 'Unable to build a road route for this trip.' });
+          setSelectedRoute({
+            ...EMPTY_ROUTE,
+            tripId: selectedTripId,
+            error: 'Unable to build a road route for this trip.',
+          });
           return;
         }
-        setSelectedRoute({ tripId: selectedTripId, coords: route.coords, loading: false, error: '', distanceMeters: route.distanceMeters, durationSeconds: route.durationSeconds });
+
+        setSelectedRoute({
+          tripId: selectedTripId,
+          coords: route.coords,
+          loading: false,
+          error: '',
+          distanceMeters: route.distanceMeters,
+          durationSeconds: route.durationSeconds,
+        });
       })
-      .catch((err) => {
+      .catch((routeError) => {
         if (controller.signal.aborted) return;
-        console.error('[PublicTracking] route fetch failed', err);
-        setSelectedRoute({ ...EMPTY_ROUTE, tripId: selectedTripId, error: 'Unable to load the road route.' });
+
+        console.error(
+          '[PublicTracking] route fetch failed',
+          routeError,
+        );
+
+        setSelectedRoute({
+          ...EMPTY_ROUTE,
+          tripId: selectedTripId,
+          error: 'Unable to load the road route.',
+        });
       });
-    // selectedTrip is read for its endpoints; the primitives below cover every change that matters.
+
+    // Do not abort this request merely because a small GPS update reruns
+    // the effect. A new route request or selection change aborts the old one.
+    // selectedTrip is read for its route endpoints; these primitives cover
+    // every route/direction/status/location change that matters.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedTripId, selectedDirection, selectedOrigin, selectedDest, liveLat, liveLng]);
+  }, [
+    selectedTripId,
+    selectedDirection,
+    selectedOrigin,
+    selectedDestination,
+    selectedStatus,
+    liveLat,
+    liveLng,
+  ]);
 
-  useEffect(() => () => routeAbortRef.current?.abort(), []);
+  useEffect(
+    () => () => routeAbortRef.current?.abort(),
+    [],
+  );
 
-  const routeCoords = selectedRoute.tripId === selectedTripId ? selectedRoute.coords : [];
-  const mapFocusPositions = routeCoords.length > 0 ? routeCoords : activeVanPositions;
+  const routeCoords =
+    selectedRoute.tripId === selectedTripId
+      ? selectedRoute.coords
+      : [];
 
-  // ── Callbacks ──
-  const openTrip   = useCallback((tripId) => { setSheetTripId(tripId); setSelectedTripId(tripId); }, []);
-  const closeSheet = useCallback(() => { setSheetTripId(null); setSelectedTripId(null); }, []);
+  const mapFocusPositions =
+    routeCoords.length > 0
+      ? routeCoords
+      : activeVanPositions;
 
-  // "Show on map": on phones this switches to the Map tab and keeps the van highlighted with its route.
-  const focusOnMap = useCallback((trip) => {
-    const { position } = resolveTripPosition(trip);
-    setSelectedTripId(trip.id);
-    if (!isDesktop) { setSheetTripId(null); setActiveTab('map'); }
-    if (position) setTimeout(() => mapRef.current?.setView(position, 14, { animate: true }), isDesktop ? 0 : 200);
-  }, [resolveTripPosition, isDesktop]);
+  // ── Callbacks ─────────────────────────────────────────────────────────────
 
-  // ── Render states ──
+  const openTrip = useCallback((tripId) => {
+    setSheetTripId(tripId);
+    setSelectedTripId(tripId);
+  }, []);
+
+  const closeSheet = useCallback(() => {
+    setSheetTripId(null);
+    setSelectedTripId(null);
+  }, []);
+
+  const focusOnMap = useCallback(
+    (trip) => {
+      const resolved = resolveTripPosition(trip);
+      setSelectedTripId(trip.id);
+      setSheetTripId(null);
+
+      if (!isDesktop) {
+        setActiveTab('map');
+      }
+
+      if (resolved.position) {
+        setTimeout(() => {
+          mapRef.current?.setView(
+            resolved.position,
+            14,
+            { animate: true },
+          );
+        }, isDesktop ? 0 : 200);
+      }
+    },
+    [resolveTripPosition, isDesktop],
+  );
+
+  const refreshNow = useCallback(() => {
+    const controller = new AbortController();
+    fetchTrips(controller.signal, { silent: true });
+  }, [fetchTrips]);
+
+  // ── Derived detail-sheet information ──────────────────────────────────────
+
+  const sheetTown = sheetTrip ? townOf(sheetTrip) : null;
+  const sheetLive = sheetTrip ? liveData[sheetTrip.id] : null;
+  const sheetGps = sheetTrip
+    ? resolveTripPosition(sheetTrip)
+    : null;
+  const sheetSeats = sheetTrip
+    ? resolveSeatInfo(sheetTrip)
+    : null;
+  const sheetEta =
+    sheetTrip && ETA_STATUSES.includes(sheetTrip.status)
+      ? liveEtas[sheetTrip.id] ?? null
+      : null;
+  const sheetRoute =
+    sheetTrip && selectedRoute.tripId === sheetTrip.id
+      ? selectedRoute
+      : null;
+  const sheetRouteCoords = sheetRoute?.coords ?? [];
+  const isCompletedSheet = sheetTrip?.status === 'COMPLETED';
+
+  // ── Sections ──────────────────────────────────────────────────────────────
+
+  const vansSection = (
+    <div className="space-y-5">
+      <div className="grid grid-cols-3 gap-2">
+        <MetricTile
+          label="Boarding"
+          value={boardingTrips.length}
+          tone="ok"
+        />
+        <MetricTile
+          label="On the road"
+          value={drivingTrips.length}
+          tone="info"
+        />
+        <MetricTile
+          label="Completed today"
+          value={visibleCompletedTrips.length}
+          tone="muted"
+        />
+      </div>
+
+      {legacyTerminalTrips.length > 0 && (
+        <section>
+          <SectionHeader
+            title="Terminal status updating"
+            count={legacyTerminalTrips.length}
+            hint="These are older terminal records. Their status will be refreshed by the dispatcher. They are not waiting in a FIFO queue."
+          />
+          <Card className="overflow-hidden">
+            <ul className="ui-divide">
+              {legacyTerminalTrips.map((trip) => (
+                <VanRow
+                  key={trip.id}
+                  trip={trip}
+                  onOpen={openTrip}
+                  trailing={
+                    <span className="flex flex-col items-end gap-1.5">
+                      <Seats {...resolveSeatInfo(trip)} />
+                      <StatusChip status={trip.status} />
+                    </span>
+                  }
+                />
+              ))}
+            </ul>
+          </Card>
+        </section>
+      )}
+
+      <section>
+        <SectionHeader
+          title="Boarding now"
+          count={boardingTrips.length}
+          hint="These vans are accepting passengers. Each van may board independently; there is no cooperative FIFO waiting line."
+        />
+
+        <Card className="overflow-hidden">
+          {boardingTrips.length === 0 ? (
+            <EmptyState
+              icon="van"
+              title="No vans boarding right now"
+            >
+              Vans appear here as soon as they are ready to accept
+              passengers. Seat availability is updated from the server.
+            </EmptyState>
+          ) : (
+            <ul className="ui-divide">
+              {boardingTrips.map((trip) => {
+                const seats = resolveSeatInfo(trip);
+                const isFull = seats.available === 0;
+
+                return (
+                  <VanRow
+                    key={trip.id}
+                    trip={trip}
+                    onOpen={openTrip}
+                    trailing={
+                      <span className="flex flex-col items-end gap-1.5">
+                        <Seats
+                          available={seats.available}
+                          total={seats.total}
+                          big
+                        />
+                        <Chip tone={isFull ? 'bad' : 'ok'}>
+                          {isFull ? 'Full' : 'seats free'}
+                        </Chip>
+                      </span>
+                    }
+                  />
+                );
+              })}
+            </ul>
+          )}
+        </Card>
+      </section>
+
+      <section>
+        <SectionHeader
+          title="On the road"
+          count={drivingTrips.length}
+          hint="Track vans travelling to the terminal or returning to their municipality."
+        />
+
+        <Card className="overflow-hidden">
+          {drivingTrips.length === 0 ? (
+            <EmptyState
+              icon="van"
+              title="No vans in transit"
+            >
+              Vans that have departed will appear here with their latest
+              location and estimated arrival when available.
+            </EmptyState>
+          ) : (
+            <ul className="ui-divide">
+              {drivingTrips.map((trip) => {
+                const data = liveData[trip.id];
+                const seats = resolveSeatInfo(trip);
+                const gps = resolveTripPosition(trip);
+                const eta = liveEtas[trip.id];
+
+                return (
+                  <VanRow
+                    key={trip.id}
+                    trip={trip}
+                    onOpen={openTrip}
+                    subtitle={`${tripRouteLabel(trip)}${eta ? ` · arrives ${formatTime(eta.eta) ?? '—'}` : ''}`}
+                    trailing={
+                      <span className="flex flex-col items-end gap-1.5">
+                        <Seats
+                          available={seats.available}
+                          total={seats.total}
+                        />
+                        <Chip tone={statusMeta(trip.status).tone}>
+                          {gps.isLive
+                            ? speedLabel(data?.smoothedSpeed)
+                            : statusMeta(trip.status).label}
+                        </Chip>
+                      </span>
+                    }
+                  />
+                );
+              })}
+            </ul>
+          )}
+        </Card>
+      </section>
+
+      <section>
+        <SectionHeader
+          title="Completed today"
+          count={visibleCompletedTrips.length}
+          hint="Trips completed today, using the terminal's Asia/Manila calendar date."
+        />
+
+        <Card className="overflow-hidden">
+          {visibleCompletedTrips.length === 0 ? (
+            <EmptyState
+              icon="check"
+              title="No completed trips yet"
+            >
+              Completed trips will remain listed here for the rest of today.
+            </EmptyState>
+          ) : (
+            <ul className="ui-divide">
+              {visibleCompletedTrips.map((trip) => {
+                const seats = resolveSeatInfo(trip);
+                const completedAt =
+                  trip.actualArrival ??
+                  trip.actualDeparture ??
+                  trip.scheduledTime;
+
+                return (
+                  <VanRow
+                    key={trip.id}
+                    trip={trip}
+                    onOpen={openTrip}
+                    subtitle={`Completed ${formatTime(completedAt) ?? 'today'} · ${tripRouteLabel(trip)}`}
+                    trailing={
+                      <span className="flex flex-col items-end gap-1.5">
+                        <Seats
+                          available={seats.available}
+                          total={seats.total}
+                        />
+                        <Chip tone="muted">Completed</Chip>
+                      </span>
+                    }
+                  />
+                );
+              })}
+            </ul>
+          )}
+        </Card>
+      </section>
+
+      <p className="c-muted px-1 pb-2 text-center text-xs font-medium">
+        Van colour indicates its municipality of origin. Locations are shared
+        by drivers and may be delayed or unavailable when GPS signal is weak.
+      </p>
+    </div>
+  );
+
+  // ── Render states ─────────────────────────────────────────────────────────
+
   const shell = (children) => (
-    <div className="ui-root" data-theme={theme} style={{ height: '100dvh' }}>
+    <div
+      className="ui-root"
+      data-theme={theme}
+      style={{ height: '100dvh' }}
+    >
       <style>{THEME_CSS}</style>
       {children}
     </div>
@@ -1206,18 +2568,30 @@ export default function PublicTracking() {
   if (loading) {
     return shell(
       <div className="flex h-full items-center justify-center p-6">
-        <Card className="flex items-center gap-3 px-5 py-4"><Spinner className="c-primary h-5 w-5" /><span className="font-bold">Loading live vans…</span></Card>
+        <Card className="flex items-center gap-3 px-5 py-4">
+          <Spinner className="c-primary h-5 w-5" />
+          <span className="font-bold">Loading live vans…</span>
+        </Card>
       </div>,
     );
   }
 
-  if (error && activeTrips.length === 0) {
+  if (error && trips.length === 0) {
     return shell(
       <div className="flex h-full items-center justify-center p-6">
         <Card className="w-full max-w-md space-y-4 p-6 text-center">
-          <h1 className="text-xl font-extrabold">Can't reach live tracking</h1>
+          <h1 className="text-xl font-extrabold">
+            Can't reach live tracking
+          </h1>
           <Notice>{error}</Notice>
-          <Btn variant="primary" size="lg" className="w-full" onClick={() => setReloadToken((n) => n + 1)}>Try again</Btn>
+          <Btn
+            variant="primary"
+            size="lg"
+            className="w-full"
+            onClick={() => setReloadToken((value) => value + 1)}
+          >
+            Try again
+          </Btn>
         </Card>
       </div>,
     );
@@ -1227,197 +2601,106 @@ export default function PublicTracking() {
     socketStatus === 'connected'
       ? { text: 'Live', tone: 'ok', ping: true }
       : socketStatus === 'disconnected'
-      ? { text: 'Offline', tone: 'bad', ping: false }
-      : { text: 'Connecting', tone: 'warn', ping: false };
-
-  // ── Sheet: selected van details ──
-  const sheetPending  = Boolean(sheetTrip) && isPendingQueue(sheetTrip);
-  const sheetTown     = sheetTrip ? townOf(sheetTrip) : null;
-  const sheetLive     = sheetTrip ? liveData[sheetTrip.id] : null;
-  const sheetGps      = sheetTrip ? resolveTripPosition(sheetTrip) : null;
-  const sheetSeats    = sheetTrip ? resolveSeatInfo(sheetTrip, sheetLive) : null;
-  const sheetEta      = sheetTrip && ETA_STATUSES.includes(sheetTrip.status) ? liveEtas[sheetTrip.id] ?? null : null;
-  const sheetQueuePos = sheetTrip ? queuePositions.get(sheetTrip.id) : null;
-  const sheetRoute    = sheetTrip && selectedRoute.tripId === sheetTrip.id ? selectedRoute : null;
-  const sheetRouteCoords = sheetRoute?.coords ?? [];
-
-  const vansSection = (
-    <div className="space-y-5">
-      <div className="grid grid-cols-3 gap-2">
-        <MetricTile label="Boarding" value={boardingTrips.length} tone="ok" />
-        <MetricTile label="In queue" value={queuedTrips.length} tone="violet" />
-        <MetricTile label="On the road" value={drivingTrips.length} tone="info" />
-      </div>
-
-      {/* Boarding */}
-      <section>
-        <SectionHeader title="Boarding now" count={boardingTrips.length} hint="Vans you can ride right now. The number is how many seats are free." />
-        <Card className="overflow-hidden">
-          {boardingTrips.length === 0 ? (
-            <EmptyState icon="van" title="No vans boarding">When a van opens for passengers it shows up here with its free seats.</EmptyState>
-          ) : (
-            <ul className="ui-divide">
-              {boardingTrips.map((trip) => {
-                const data = liveData[trip.id];
-                const seat = resolveSeatInfo(trip, data);
-                const full = seat.available === 0;
-                return (
-                  <VanRow key={trip.id} trip={trip} onOpen={openTrip}
-                    trailing={
-                      <span className="flex flex-col items-end gap-1.5">
-                        <Seats available={seat.available} total={seat.total} big />
-                        <Chip tone={full ? 'bad' : 'ok'}>{full ? 'Full' : 'seats free'}</Chip>
-                      </span>
-                    } />
-                );
-              })}
-            </ul>
-          )}
-        </Card>
-      </section>
-
-      {/* Queue */}
-      <section>
-        <SectionHeader title="Terminal queue" count={queuedTrips.length}
-          hint="Each cooperative has its own line. Vans board one at a time in the order shown." />
-        {queuedTrips.length === 0 ? (
-          <Card><EmptyState icon="building" title="No vans waiting">Nobody is queued at the terminal right now.</EmptyState></Card>
-        ) : (
-          <div className="space-y-3">
-            {pendingTrips.length > 0 && (
-              <Card className="overflow-hidden">
-                <div className="ui-line flex items-center justify-between gap-2 border-b px-4 py-3">
-                  <span className="flex min-w-0 items-center gap-2 font-extrabold">
-                    <Icon name="building" className="c-muted h-4 w-4 shrink-0" />
-                    <span className="truncate">Just arrived</span>
-                  </span>
-                  <span className="c-muted shrink-0 text-xs font-bold">being placed in a queue</span>
-                </div>
-                <ul className="ui-divide">
-                  {pendingTrips.map((trip) => {
-                    const seat = resolveSeatInfo(trip, liveData[trip.id]);
-                    return (
-                      <VanRow key={trip.id} trip={trip} onOpen={openTrip}
-                        trailing={
-                          <span className="flex flex-col items-end gap-1.5">
-                            <Seats available={seat.available} total={seat.total} />
-                            <Chip tone="warn">At terminal</Chip>
-                          </span>
-                        } />
-                    );
-                  })}
-                </ul>
-              </Card>
-            )}
-
-            {queueLanes.map((lane) => (
-              <Card key={lane.key} className="overflow-hidden">
-                <div className="ui-line border-b px-4 py-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="flex min-w-0 items-center gap-2 font-extrabold">
-                      <Icon name="building" className="c-muted h-4 w-4 shrink-0" />
-                      <span className="truncate">{lane.name}</span>
-                    </span>
-                    <span className="c-muted shrink-0 text-xs font-bold">
-                      <span className="num text-sm" style={{ color: 'var(--text)' }}>{lane.trips.length}</span> waiting
-                    </span>
-                  </div>
-                  {lane.boardingNow.length > 0 && (
-                    <p className="c-ok mt-1 truncate text-xs font-bold">
-                      Boarding now: {lane.boardingNow.map((t) => `${t.van?.plateNumber ?? 'van'} → ${legDestination(t)}`).join(', ')}
-                    </p>
-                  )}
-                </div>
-                <ul className="ui-divide">
-                  {lane.trips.map((trip, index) => (
-                    <VanRow key={trip.id} trip={trip} onOpen={openTrip}
-                      subtitle={index === 0 ? 'Next to board' : `${index} ${index === 1 ? 'van' : 'vans'} ahead`}
-                      trailing={
-                        <span className="chip-violet flex shrink-0 flex-col items-center rounded-xl px-3 py-1.5">
-                          <span className="num text-xl leading-none">#{index + 1}</span>
-                          <span className="mt-0.5 text-[11px] font-bold">in line</span>
-                        </span>
-                      } />
-                  ))}
-                </ul>
-              </Card>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* On the road */}
-      <section>
-        <SectionHeader title="On the road" count={drivingTrips.length} hint="Vans that have left. Tap one to see where it is and when it arrives." />
-        <Card className="overflow-hidden">
-          {drivingTrips.length === 0 ? (
-            <EmptyState icon="van" title="No vans in transit">Vans on the move will appear here.</EmptyState>
-          ) : (
-            <ul className="ui-divide">
-              {drivingTrips.map((trip) => {
-                const data = liveData[trip.id];
-                const seat = resolveSeatInfo(trip, data);
-                const gps = resolveTripPosition(trip);
-                const eta = liveEtas[trip.id];
-                return (
-                  <VanRow key={trip.id} trip={trip} onOpen={openTrip}
-                    subtitle={`${tripRouteLabel(trip)}${eta ? ` · arrives ${formatTime(eta.eta)}` : ''}`}
-                    trailing={
-                      <span className="flex flex-col items-end gap-1.5">
-                        <Seats available={seat.available} total={seat.total} />
-                        <Chip tone={statusMeta(trip.status).tone}>{gps.isLive ? speedLabel(data?.smoothedSpeed) : statusMeta(trip.status).label}</Chip>
-                      </span>
-                    } />
-                );
-              })}
-            </ul>
-          )}
-        </Card>
-      </section>
-
-      <p className="c-muted px-1 pb-2 text-center text-xs font-medium">
-        Van colour shows the town it is from. Locations come live from each driver's phone.
-      </p>
-    </div>
-  );
+        ? { text: 'Offline', tone: 'bad', ping: false }
+        : { text: 'Connecting', tone: 'warn', ping: false };
 
   return shell(
     <div className="flex h-full flex-col overflow-hidden">
-      {/* Header */}
       <header className="ui-header z-30 shrink-0">
         <div className="ui-pad flex h-14 items-center gap-3 lg:h-16">
-          <span className="b-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-xl"><Icon name="van" /></span>
+          <span className="b-primary flex h-9 w-9 shrink-0 items-center justify-center rounded-xl">
+            <Icon name="van" />
+          </span>
+
           <div className="min-w-0 flex-1">
-            <p className="truncate text-base font-extrabold leading-tight tracking-tight">Terminalink</p>
-            <p className="c-muted truncate text-xs font-semibold leading-tight">Live van tracking</p>
+            <p className="truncate text-base font-extrabold leading-tight tracking-tight">
+              Terminalink
+            </p>
+            <p className="c-muted truncate text-xs font-semibold leading-tight">
+              Live van tracking
+            </p>
           </div>
-          <span className={`chip-${socketChip.tone} inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold`}>
+
+          <span
+            className={`chip-${socketChip.tone} inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold`}
+          >
             <span className="relative flex h-2 w-2">
-              {socketChip.ping && <span className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-70" style={{ background: 'currentColor' }} />}
-              <span className="relative inline-flex h-2 w-2 rounded-full" style={{ background: 'currentColor' }} />
+              {socketChip.ping && (
+                <span
+                  className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-70"
+                  style={{ background: 'currentColor' }}
+                />
+              )}
+              <span
+                className="relative inline-flex h-2 w-2 rounded-full"
+                style={{ background: 'currentColor' }}
+              />
             </span>
             {socketChip.text}
           </span>
-          <Btn variant="ghost" size="icon" onClick={toggleTheme} aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
+
+          <Btn
+            variant="ghost"
+            size="icon"
+            onClick={toggleTheme}
+            aria-label={
+              theme === 'dark'
+                ? 'Switch to light mode'
+                : 'Switch to dark mode'
+            }
+          >
             <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
           </Btn>
-          <Btn onClick={() => navigate('/login')} aria-label="Staff access">
-            <Icon name="lock" className="h-[18px] w-[18px]" /> <span className="hidden sm:inline">Staff</span>
+
+          <Btn
+            onClick={() => navigate('/login')}
+            aria-label="Staff access"
+          >
+            <Icon name="lock" className="h-[18px] w-[18px]" />
+            <span className="hidden sm:inline">Staff</span>
           </Btn>
         </div>
 
-        {/* Town filter: pick where the van is from */}
         {townChips.length > 1 && (
-          <div className="ui-pad no-scrollbar flex gap-2 overflow-x-auto pb-3" role="group" aria-label="Filter vans by town">
-            <button type="button" className="town-pill inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-sm font-bold"
-              aria-pressed={effectiveFilter === null} onClick={() => setTownFilter(null)}>
-              All towns <span className="num text-xs opacity-70">{activeTrips.length}</span>
+          <div
+            className="ui-pad no-scrollbar flex gap-2 overflow-x-auto pb-3"
+            role="group"
+            aria-label="Filter vans by town"
+          >
+            <button
+              type="button"
+              className="town-pill inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-sm font-bold"
+              aria-pressed={effectiveFilter === null}
+              onClick={() => setTownFilter(null)}
+            >
+              All towns
+              <span className="num text-xs opacity-70">
+                {activeTrips.length + completedTrips.length}
+              </span>
             </button>
-            {townChips.map((t) => (
-              <button key={t.key} type="button" className="town-pill inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-sm font-bold"
-                aria-pressed={effectiveFilter === t.key} onClick={() => setTownFilter(effectiveFilter === t.key ? null : t.key)}>
-                <span className="h-2.5 w-2.5 rounded-full" style={{ background: t.color }} />
-                {t.name} <span className="num text-xs opacity-70">{t.count}</span>
+
+            {townChips.map((town) => (
+              <button
+                key={town.key}
+                type="button"
+                className="town-pill inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-sm font-bold"
+                aria-pressed={effectiveFilter === town.key}
+                onClick={() =>
+                  setTownFilter(
+                    effectiveFilter === town.key
+                      ? null
+                      : town.key,
+                  )
+                }
+              >
+                <span
+                  className="h-2.5 w-2.5 rounded-full"
+                  style={{ background: town.color }}
+                />
+                {town.name}
+                <span className="num text-xs opacity-70">
+                  {town.count}
+                </span>
               </button>
             ))}
           </div>
@@ -1427,91 +2710,209 @@ export default function PublicTracking() {
       {socketStatus === 'disconnected' && (
         <div className="chip-warn z-10 shrink-0 px-4 py-2 text-center text-sm font-bold">
           Live updates paused. Reconnecting…{' '}
-          <button onClick={() => setReloadToken((n) => n + 1)} className="ml-1 font-extrabold underline underline-offset-2">Reload</button>
+          <button
+            type="button"
+            onClick={refreshNow}
+            className="ml-1 font-extrabold underline underline-offset-2"
+          >
+            Refresh data
+          </button>
         </div>
       )}
-      {error && activeTrips.length > 0 && (
-        <div className="chip-bad z-10 shrink-0 px-4 py-2 text-center text-sm font-bold">{error}</div>
+
+      {error && trips.length > 0 && (
+        <div className="chip-bad z-10 shrink-0 px-4 py-2 text-center text-sm font-bold">
+          {error} Showing the latest data already received.
+        </div>
       )}
 
-      {/* Body */}
       <div className="relative z-0 flex min-h-0 flex-1 overflow-hidden">
-        {/* Van lists (phones: the "Vans" tab; desktop: always beside the map) */}
-        <aside className={`${activeTab === 'map' ? 'hidden lg:flex' : 'flex'} ui-line min-w-0 flex-1 flex-col overflow-hidden lg:w-[26rem] lg:flex-none lg:border-r xl:w-[28rem]`}>
+        <aside
+          className={`${activeTab === 'map' ? 'hidden lg:flex' : 'flex'} ui-line min-w-0 flex-1 flex-col overflow-hidden lg:w-[26rem] lg:flex-none lg:border-r xl:w-[28rem]`}
+        >
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-28 lg:pb-6">
-            <div className="ui-pad pt-4 lg:pr-4">{vansSection}</div>
+            <div className="ui-pad pt-4 lg:pr-4">
+              {vansSection}
+            </div>
           </div>
         </aside>
 
-        {/* Map (phones: its own tab) */}
-        <main className={`${activeTab === 'map' ? 'block' : 'hidden'} relative z-0 flex-1 lg:block`} style={{ background: 'var(--surface-2)' }}>
-          <MapContainer center={MAP_CENTER} zoom={11} className="h-full w-full" ref={mapRef} zoomControl={false}>
+        <main
+          className={`${activeTab === 'map' ? 'block' : 'hidden'} relative z-0 flex-1 lg:block`}
+          style={{ background: 'var(--surface-2)' }}
+        >
+          <MapContainer
+            center={MAP_CENTER}
+            zoom={11}
+            className="h-full w-full"
+            ref={mapRef}
+            zoomControl={false}
+          >
             <MapInvalidator active={mapVisible} />
             <ZoomControl position="topright" />
-            <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
-            <MapBoundsFitter positions={mapFocusPositions} active={mapVisible} />
-            <SelectionFocus tripId={selectedTripId} position={selectedPosition} routeCoords={routeCoords} active={mapVisible} />
+
+            <TileLayer
+              attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+            />
+
+            <MapBoundsFitter
+              positions={mapFocusPositions}
+              active={mapVisible}
+            />
+
+            <SelectionFocus
+              tripId={selectedTripId}
+              position={selectedPosition}
+              routeCoords={routeCoords}
+              active={mapVisible}
+            />
 
             <Marker position={VIRAC_HUB} icon={hubIcon} />
 
-            {selectedTrip && selectedGps?.isLive && typeof selectedGps.accuracy === 'number' && selectedGps.accuracy > 0 && (
-              <Circle center={selectedPosition} radius={selectedGps.accuracy}
-                pathOptions={{ color: accuracyRing(selectedGps.accuracy), fillColor: accuracyRing(selectedGps.accuracy), fillOpacity: 0.08, weight: 1 }} />
-            )}
+            {selectedTrip &&
+              selectedTrip.status !== 'COMPLETED' &&
+              selectedGps?.isLive &&
+              typeof selectedGps.accuracy === 'number' &&
+              selectedGps.accuracy > 0 && (
+                <Circle
+                  center={selectedPosition}
+                  radius={selectedGps.accuracy}
+                  pathOptions={{
+                    color: accuracyRing(selectedGps.accuracy),
+                    fillColor: accuracyRing(selectedGps.accuracy),
+                    fillOpacity: 0.08,
+                    weight: 1,
+                  }}
+                />
+              )}
 
             {routeCoords.length > 1 && (
-              <Polyline positions={routeCoords}
-                pathOptions={{ color: selectedTown?.color ?? '#0f766e', weight: 5, opacity: 0.85, lineCap: 'round', lineJoin: 'round' }} />
+              <Polyline
+                positions={routeCoords}
+                pathOptions={{
+                  color: selectedTown?.color ?? '#0f766e',
+                  weight: 5,
+                  opacity: 0.85,
+                  lineCap: 'round',
+                  lineJoin: 'round',
+                }}
+              />
             )}
 
             {markerGroups.map((group) => {
               const trip = group.primary;
               const data = liveData[trip.id];
-              const moving = (msToKmh(data?.smoothedSpeed) ?? 0) >= MOVING_HEADING_KMH;
-              const heading = group.isLive && moving && typeof data?.heading === 'number' ? data.heading : null;
-              const isSelected = group.trips.some((t) => t.id === selectedTripId);
+              const moving =
+                (msToKmh(data?.smoothedSpeed) ?? 0) >=
+                MOVING_HEADING_KMH;
+
+              const heading =
+                group.isLive &&
+                moving &&
+                typeof data?.heading === 'number'
+                  ? data.heading
+                  : null;
+
+              const isSelected = group.trips.some(
+                (item) => item.id === selectedTripId,
+              );
+
               const town = townOf(trip);
-              const statusHex = (isPendingQueue(trip) ? PENDING_META : statusMeta(trip.status)).hex;
+              const statusHex = statusMeta(trip.status).hex;
 
               return (
-                <Marker key={group.key} position={group.position} icon={getVanMarkerIcon(town.color, statusHex, heading, isSelected)}
-                  zIndexOffset={isSelected ? 1000 : 0} eventHandlers={{ click: () => openTrip(trip.id) }} />
+                <Marker
+                  key={group.key}
+                  position={group.position}
+                  icon={getVanMarkerIcon(
+                    town.color,
+                    statusHex,
+                    heading,
+                    isSelected,
+                  )}
+                  zIndexOffset={isSelected ? 1000 : 0}
+                  eventHandlers={{
+                    click: () => openTrip(trip.id),
+                  }}
+                />
               );
             })}
           </MapContainer>
 
-          {/* Live count + current selection */}
           <div className="pointer-events-none absolute left-3 top-3 z-[1000] flex max-w-[calc(100%-5rem)] flex-col items-start gap-2">
             <span className="ui-map-overlay inline-flex items-center gap-2 rounded-full px-3 py-2 text-xs font-bold">
               <span className="relative flex h-2 w-2">
-                {liveCount > 0 && <span className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-70" style={{ background: 'var(--primary)' }} />}
-                <span className="relative inline-flex h-2 w-2 rounded-full" style={{ background: liveCount > 0 ? 'var(--primary)' : 'var(--muted)' }} />
+                {liveCount > 0 && (
+                  <span
+                    className="absolute inline-flex h-full w-full animate-ping rounded-full opacity-70"
+                    style={{ background: 'var(--primary)' }}
+                  />
+                )}
+                <span
+                  className="relative inline-flex h-2 w-2 rounded-full"
+                  style={{
+                    background:
+                      liveCount > 0
+                        ? 'var(--primary)'
+                        : 'var(--muted)',
+                  }}
+                />
               </span>
-              <span className="num">{liveCount}</span> {liveCount === 1 ? 'van' : 'vans'} live
+              <span className="num">{liveCount}</span>
+              {liveCount === 1 ? 'van' : 'vans'} live
             </span>
 
             {selectedTrip && !sheetTripId && (
               <span className="ui-map-overlay pointer-events-auto inline-flex max-w-full items-center gap-2 rounded-full py-1.5 pl-3 pr-1.5 text-xs font-bold">
-                <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: selectedTown?.color }} />
-                <span className="min-w-0 truncate">{selectedTrip.van?.plateNumber ?? 'Van'} · {tripRouteLabel(selectedTrip)}</span>
-                <button type="button" onClick={() => setSheetTripId(selectedTrip.id)}
-                  className="b-primary ui-btn h-7 shrink-0 rounded-full px-3 text-xs font-bold">Details</button>
-                <button type="button" onClick={closeSheet} aria-label="Stop following"
-                  className="chip-muted flex h-7 w-7 shrink-0 items-center justify-center rounded-full"><Icon name="x" className="h-3.5 w-3.5" /></button>
+                <span
+                  className="h-2.5 w-2.5 shrink-0 rounded-full"
+                  style={{ background: selectedTown?.color }}
+                />
+                <span className="min-w-0 truncate">
+                  {selectedTrip.van?.plateNumber ?? 'Van'} ·{' '}
+                  {tripRouteLabel(selectedTrip)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSheetTripId(selectedTrip.id)}
+                  className="b-primary ui-btn h-7 shrink-0 rounded-full px-3 text-xs font-bold"
+                >
+                  Details
+                </button>
+                <button
+                  type="button"
+                  onClick={closeSheet}
+                  aria-label="Stop following"
+                  className="chip-muted flex h-7 w-7 shrink-0 items-center justify-center rounded-full"
+                >
+                  <Icon name="x" className="h-3.5 w-3.5" />
+                </button>
               </span>
             )}
           </div>
 
-          {/* Legend: which colour is which town */}
           {townChips.length > 0 && (
-            <div className="ui-map-overlay pointer-events-none absolute left-3 z-[1000] max-w-[calc(100%-1.5rem)] rounded-2xl px-3 py-2 lg:bottom-4"
-              style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 4.5rem)' }}>
-              <p className="c-muted mb-1 text-[10px] font-extrabold uppercase tracking-wider">Vans from</p>
+            <div
+              className="ui-map-overlay pointer-events-none absolute left-3 z-[1000] max-w-[calc(100%-1.5rem)] rounded-2xl px-3 py-2 lg:bottom-4"
+              style={{
+                bottom: 'calc(env(safe-area-inset-bottom, 0px) + 4.5rem)',
+              }}
+            >
+              <p className="c-muted mb-1 text-[10px] font-extrabold uppercase tracking-wider">
+                Vans from
+              </p>
               <ul className="flex flex-wrap gap-x-3 gap-y-1">
-                {townChips.map((t) => (
-                  <li key={t.key} className="flex items-center gap-1.5 text-xs font-bold">
-                    <span className="h-2.5 w-2.5 rounded-full" style={{ background: t.color }} />{t.name}
+                {townChips.map((town) => (
+                  <li
+                    key={town.key}
+                    className="flex items-center gap-1.5 text-xs font-bold"
+                  >
+                    <span
+                      className="h-2.5 w-2.5 rounded-full"
+                      style={{ background: town.color }}
+                    />
+                    {town.name}
                   </li>
                 ))}
               </ul>
@@ -1520,72 +2921,146 @@ export default function PublicTracking() {
 
           {activeTrips.length > 0 && liveCount === 0 && (
             <div className="ui-map-overlay pointer-events-none absolute left-1/2 top-16 z-[1000] flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-center justify-center gap-2 rounded-2xl px-4 py-3 text-center text-xs font-bold">
-              <Spinner className="h-4 w-4" /> Waiting for drivers to share their GPS…
+              <Spinner className="h-4 w-4" />
+              Waiting for drivers to share their GPS…
             </div>
           )}
         </main>
       </div>
 
-      <BottomNav tab={activeTab} onChange={setActiveTab} counts={{ vans: visibleTrips.length, map: 0 }} />
+      <BottomNav
+        tab={activeTab}
+        onChange={setActiveTab}
+        counts={{
+          vans: visibleActiveTrips.length,
+          map: 0,
+        }}
+      />
 
-      {/* Van details */}
-      <Sheet open={Boolean(sheetTrip)} onClose={closeSheet} dock
+      <Sheet
+        open={Boolean(sheetTrip)}
+        onClose={closeSheet}
+        dock
         title={sheetTrip?.van?.plateNumber ?? ''}
-        subtitle={sheetTrip ? (
-          <span className="inline-flex items-center gap-2">
-            <TownTag town={sheetTown} />
-            <span>·</span>
-            <span className="truncate">{sheetTrip.driver?.name ?? 'No driver assigned'}</span>
-          </span>
-        ) : ''}
-        footer={sheetTrip && (
-          <Btn variant="primary" size="lg" className="w-full" onClick={() => focusOnMap(sheetTrip)} disabled={!sheetGps?.position}>
-            <Icon name="locate" /> Show on map
-          </Btn>
-        )}>
+        subtitle={
+          sheetTrip ? (
+            <span className="inline-flex items-center gap-2">
+              <TownTag town={sheetTown} />
+              <span>·</span>
+              <span className="truncate">
+                {sheetTrip.driver?.name ?? 'No driver assigned'}
+              </span>
+            </span>
+          ) : ''
+        }
+        footer={
+          sheetTrip && !isCompletedSheet && (
+            <Btn
+              variant="primary"
+              size="lg"
+              className="w-full"
+              onClick={() => focusOnMap(sheetTrip)}
+              disabled={!sheetGps?.position}
+            >
+              <Icon name="locate" />
+              Show on map
+            </Btn>
+          )
+        }
+      >
         {sheetTrip && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center gap-2">
-              <StatusChip status={sheetTrip.status} pending={sheetPending} />
-              <Chip tone={getDirection(sheetTrip) === 'RETURN' ? 'violet' : 'info'}>
-                {getDirection(sheetTrip) === 'RETURN' ? 'Leaving the terminal' : 'Coming to the terminal'}
+              <StatusChip status={sheetTrip.status} />
+              <Chip
+                tone={
+                  getDirection(sheetTrip) === 'RETURN'
+                    ? 'violet'
+                    : 'info'
+                }
+              >
+                {getDirection(sheetTrip) === 'RETURN'
+                  ? 'Return to municipality'
+                  : 'Going to terminal'}
               </Chip>
-              {queueNameOf(sheetTrip) && getDirection(sheetTrip) === 'RETURN' && !sheetPending && <Chip>{queueNameOf(sheetTrip)}</Chip>}
+              {getDirection(sheetTrip) === 'RETURN' &&
+                sheetTrip.van?.cooperative?.name && (
+                  <Chip>{sheetTrip.van.cooperative.name}</Chip>
+                )}
             </div>
 
-            <p className="c-muted text-sm font-semibold">{tripDirectionText(sheetTrip)}</p>
+            <p className="c-muted text-sm font-semibold">
+              {tripDirectionText(sheetTrip)}
+            </p>
 
-            {sheetPending && <Notice tone="warn">A dispatcher will place this van in a queue shortly. Check back for its position in line.</Notice>}
+            {sheetTrip.status === 'BOARDING' &&
+              getDirection(sheetTrip) === 'RETURN' && (
+                <Notice tone="ok">
+                  This van has checked in and is boarding at the terminal.
+                  Other checked-in vans may board at the same time.
+                </Notice>
+              )}
+
+            {sheetTrip.status === 'QUEUED' && (
+              <Notice tone="warn">
+                This is an older terminal status. The dispatcher terminal
+                view will convert it to boarding. It is not a current FIFO
+                queue position.
+              </Notice>
+            )}
+
+            {sheetTrip.status === 'DELAYED' && (
+              <Notice tone="warn">
+                The driver has reported a delay. The displayed location may
+                be unavailable until a fresh GPS update arrives.
+              </Notice>
+            )}
 
             <div className="grid grid-cols-2 gap-3">
               <div className="ui-soft rounded-2xl p-4">
-                <Seats available={sheetSeats.available} total={sheetSeats.total} big />
+                <Seats
+                  available={sheetSeats?.available}
+                  total={sheetSeats?.total}
+                  big
+                />
                 <p className="c-muted mt-1 flex items-center gap-1.5 text-sm font-semibold">
-                  <Icon name="users" className="h-3.5 w-3.5" /> seats free
+                  <Icon name="users" className="h-3.5 w-3.5" />
+                  seats free
                 </p>
               </div>
-              {sheetQueuePos ? (
-                <div className="ui-soft rounded-2xl p-4">
-                  <p className="num c-violet text-4xl leading-none">#{sheetQueuePos.position}</p>
-                  <p className="c-muted mt-1 text-sm font-semibold">of {sheetQueuePos.size} in line</p>
-                </div>
-              ) : (
-                <div className="ui-soft rounded-2xl p-4">
-                  <p className="num text-3xl leading-none">{sheetGps?.isLive ? speedLabel(sheetLive?.smoothedSpeed) : '—'}</p>
-                  <p className="c-muted mt-1 text-sm font-semibold">speed</p>
-                </div>
-              )}
+
+              <div className="ui-soft rounded-2xl p-4">
+                <p className="num text-3xl leading-none">
+                  {sheetGps?.isLive
+                    ? speedLabel(sheetLive?.smoothedSpeed)
+                    : '—'}
+                </p>
+                <p className="c-muted mt-1 text-sm font-semibold">
+                  current speed
+                </p>
+              </div>
             </div>
 
             {sheetEta && (
               <div className="chip-primary flex items-end justify-between rounded-2xl px-4 py-3">
                 <div>
-                  <p className="text-xs font-bold">Estimated arrival at {legDestination(sheetTrip)}</p>
-                  <p className="num mt-0.5 text-3xl leading-none">{formatTime(sheetEta.eta)}</p>
+                  <p className="text-xs font-bold">
+                    Estimated arrival at {legDestination(sheetTrip)}
+                  </p>
+                  <p className="num mt-0.5 text-3xl leading-none">
+                    {formatTime(sheetEta.eta) ?? '—'}
+                  </p>
                 </div>
+
                 <div className="text-right text-xs font-bold">
                   <EtaCountdown etaIso={sheetEta.eta} />
-                  {sheetEta.delayMinutes > 0 && <p className="mt-1"><Chip tone="warn">+{sheetEta.delayMinutes} min delay</Chip></p>}
+                  {sheetEta.delayMinutes > 0 && (
+                    <p className="mt-1">
+                      <Chip tone="warn">
+                        +{sheetEta.delayMinutes} min delay
+                      </Chip>
+                    </p>
+                  )}
                 </div>
               </div>
             )}
@@ -1593,42 +3068,74 @@ export default function PublicTracking() {
             <GpsLine gps={sheetGps} data={sheetLive} />
 
             <dl>
-              <DetailRow label="Route">{tripRouteLabel(sheetTrip)}</DetailRow>
-              <DetailRow label="Heading to">{legDestination(sheetTrip)}</DetailRow>
-              {formatTime(sheetTrip.scheduledTime) && <DetailRow label="Trip started">{formatTime(sheetTrip.scheduledTime)}</DetailRow>}
-              {sheetGps?.isLive && typeof sheetLive?.accuracy === 'number' && (
-                <DetailRow label="GPS accuracy">
-                  <span className="num">±{Math.round(sheetLive.accuracy)} m</span>
-                  {sheetLive.accuracy > LOW_ACCURACY_THRESHOLD_M && <span className="c-warn ml-1 text-xs">weak</span>}
+              <DetailRow label="Route">
+                {tripRouteLabel(sheetTrip)}
+              </DetailRow>
+
+              <DetailRow label="Heading to">
+                {legDestination(sheetTrip)}
+              </DetailRow>
+
+              {formatDateTime(sheetTrip.scheduledTime) && (
+                <DetailRow label="Trip started">
+                  {formatDateTime(sheetTrip.scheduledTime)}
                 </DetailRow>
               )}
-              <DetailRow label="Call the driver"><DriverContacts driver={sheetTrip.driver} /></DetailRow>
+
+              {sheetTrip.actualDeparture && (
+                <DetailRow label="Last departure">
+                  {formatDateTime(sheetTrip.actualDeparture)}
+                </DetailRow>
+              )}
+
+              {isCompletedSheet && sheetTrip.actualArrival && (
+                <DetailRow label="Completed at">
+                  {formatDateTime(sheetTrip.actualArrival)}
+                </DetailRow>
+              )}
+
+              {sheetGps?.isLive &&
+                typeof sheetLive?.accuracy === 'number' && (
+                  <DetailRow label="GPS accuracy">
+                    <span className="num">
+                      ±{Math.round(sheetLive.accuracy)} m
+                    </span>
+                    {sheetLive.accuracy > LOW_ACCURACY_THRESHOLD_M && (
+                      <span className="c-warn ml-1 text-xs">weak</span>
+                    )}
+                  </DetailRow>
+                )}
+
+              <DetailRow label="Call the driver">
+                <DriverContacts driver={sheetTrip.driver} />
+              </DetailRow>
             </dl>
 
             {sheetRoute?.loading && (
-              <p className="c-muted flex items-center gap-2 text-xs font-semibold"><Spinner className="h-3 w-3" /> Building road route…</p>
-            )}
-            {sheetRoute?.error && !sheetRoute.loading && <Notice tone="warn">{sheetRoute.error}</Notice>}
-            {sheetRouteCoords.length > 1 && sheetRoute?.distanceMeters != null && sheetRoute?.durationSeconds != null && (
-              <p className="c-muted text-xs font-semibold">
-                Road route: {Math.round(sheetRoute.distanceMeters / 1000)} km, about {formatDuration(sheetRoute.durationSeconds)}
+              <p className="c-muted flex items-center gap-2 text-xs font-semibold">
+                <Spinner className="h-3 w-3" />
+                Building road route…
               </p>
             )}
 
-            {siblings.length > 0 && (
-              <div>
-                <p className="c-muted mb-2 text-sm font-semibold">Other trips on this van</p>
-                <ul className="ui-soft ui-divide overflow-hidden rounded-2xl">
-                  {siblings.map((s) => (
-                    <li key={s.id}>
-                      <button type="button" onClick={() => openTrip(s.id)} className="ui-row flex min-h-[52px] w-full items-center justify-between gap-3 px-4 py-2 text-left">
-                        <span className="truncate text-sm font-bold">{tripRouteLabel(s)}</span>
-                        <StatusChip status={s.status} pending={isPendingQueue(s)} />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              </div>
+            {sheetRoute?.error && !sheetRoute.loading && (
+              <Notice tone="warn">{sheetRoute.error}</Notice>
+            )}
+
+            {sheetRouteCoords.length > 1 &&
+              sheetRoute?.distanceMeters != null &&
+              sheetRoute?.durationSeconds != null && (
+                <p className="c-muted text-xs font-semibold">
+                  Road route: {Math.round(sheetRoute.distanceMeters / 1000)} km,
+                  {' '}about {formatDuration(sheetRoute.durationSeconds)}
+                </p>
+              )}
+
+            {isCompletedSheet && (
+              <Notice tone="ok">
+                This trip is completed. It remains visible in today's trip
+                history and is no longer treated as an active vehicle.
+              </Notice>
             )}
           </div>
         )}
