@@ -1506,82 +1506,6 @@ function DelaySheet({
   );
 }
 
-function CapacitySheet({
-  open,
-  seats,
-  onChange,
-  onClose,
-}) {
-  const roundBtn =
-    'ui-btn b-default flex h-14 w-14 items-center justify-center rounded-full text-3xl font-extrabold';
-
-  return (
-    <Sheet
-      open={open}
-      onClose={onClose}
-      title="Seat capacity"
-      subtitle="How many passengers this van can carry on this trip."
-      footer={
-        <Btn
-          variant="primary"
-          size="lg"
-          className="w-full"
-          onClick={onClose}
-        >
-          Done
-        </Btn>
-      }
-    >
-      <div className="flex items-center justify-center gap-8 py-6">
-        <button
-          type="button"
-          className={roundBtn}
-          aria-label="Decrease total capacity"
-          onClick={() =>
-            onChange((current) => {
-              const total = Math.max(
-                1,
-                current.total - 1,
-              );
-
-              return {
-                total,
-                available: Math.min(
-                  current.available,
-                  total,
-                ),
-              };
-            })
-          }
-        >
-          −
-        </button>
-
-        <p className="num w-20 text-center text-6xl">
-          {seats.total}
-        </p>
-
-        <button
-          type="button"
-          className={roundBtn}
-          aria-label="Increase total capacity"
-          onClick={() =>
-            onChange((current) => ({
-              ...current,
-              total: Math.min(
-                100,
-                current.total + 1,
-              ),
-            }))
-          }
-        >
-          +
-        </button>
-      </div>
-    </Sheet>
-  );
-}
-
 function AddNumberSheet({
   open,
   value,
@@ -1884,12 +1808,7 @@ function EtaCountdown({ eta }) {
   );
 }
 
-function TripStrip({
-  trips,
-  selectedId,
-  onSelect,
-  onNew,
-}) {
+function TripStrip({ trips, selectedId, onSelect }) {
   return (
     <div
       className="-mx-4 flex gap-2 overflow-x-auto px-4 pb-1"
@@ -1940,16 +1859,6 @@ function TripStrip({
           </button>
         );
       })}
-
-      <button
-        type="button"
-        onClick={onNew}
-        aria-label="Start another trip"
-        className="ui-btn b-default flex min-w-[7.5rem] shrink-0 items-center justify-center gap-1.5 rounded-xl border-dashed px-3 py-2.5 text-sm font-bold"
-      >
-        <Icon name="plus" className="h-4 w-4" />
-        New trip
-      </button>
     </div>
   );
 }
@@ -2357,12 +2266,7 @@ function ProgressCard({
   );
 }
 
-function SeatCard({
-  seats,
-  saving,
-  onChange,
-  onEditCapacity,
-}) {
+function SeatCard({ seats, saving, onChange }) {
   const pct =
     seats.total === 0
       ? 0
@@ -2475,20 +2379,10 @@ function SeatCard({
         </p>
       )}
 
-      <div className="mt-4 flex items-center justify-between gap-3">
-        <p className="c-muted text-xs font-medium">
-          Resets to your van's registered capacity when the
-          dispatcher checks you in.
-        </p>
-
-        <Btn
-          size="sm"
-          onClick={onEditCapacity}
-        >
-          <Icon name="users" className="h-4 w-4" />
-          Capacity
-        </Btn>
-      </div>
+      <p className="c-muted mt-4 text-xs font-medium">
+        Resets to your van's registered capacity when the
+        dispatcher checks you in.
+      </p>
     </Card>
   );
 }
@@ -2671,7 +2565,6 @@ export default function DriverDashboard() {
   const [startOpen, setStartOpen] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
   const [delayOpen, setDelayOpen] = useState(false);
-  const [capacityOpen, setCapacityOpen] = useState(false);
   const [addNumberOpen, setAddNumberOpen] = useState(false);
   const [vanInfoId, setVanInfoId] = useState(null);
 
@@ -3041,9 +2934,12 @@ export default function DriverDashboard() {
   );
 
   // ── Seats ─────────────────────────────────────────────────────────────────
+  // Seat writes must include the trip direction so the backend can
+  // validate that the change is happening on the correct leg.
+  // `trip.direction` is set by the server on every trip.
 
   const persistSeats = useCallback(
-    (tripId, seats) => {
+    (tripId, seats, direction) => {
       clearTimeout(seatTimersRef.current[tripId]);
 
       seatTimersRef.current[tripId] = setTimeout(
@@ -3056,12 +2952,14 @@ export default function DriverDashboard() {
               {
                 availableSeats: seats.available,
                 totalSeats: seats.total,
+                direction,
               },
             );
           } catch (err) {
             console.warn(
               '[DriverDashboard] seat persist failed:',
-              err?.message,
+              err?.response?.data?.error ??
+                err?.message,
             );
           } finally {
             setSeatSaving(false);
@@ -3084,7 +2982,7 @@ export default function DriverDashboard() {
       [trip.id]: next,
     }));
 
-    persistSeats(trip.id, next);
+    persistSeats(trip.id, next, trip.direction);
   };
 
   // ── Live location: one watch → every active trip ──────────────────────────
@@ -4212,7 +4110,6 @@ export default function DriverDashboard() {
     setStatusError('');
     setQrOpen(false);
     setDelayOpen(false);
-    setCapacityOpen(false);
   }, [selectedId]);
 
   // ── Derived map data ──────────────────────────────────────────────────────
@@ -4416,7 +4313,6 @@ export default function DriverDashboard() {
                 trips={trips}
                 selectedId={selectedTrip?.id}
                 onSelect={setSelectedId}
-                onNew={() => setStartOpen(true)}
               />
             )}
 
@@ -4484,17 +4380,12 @@ export default function DriverDashboard() {
                   onOpenDelay={() => setDelayOpen(true)}
                 />
 
-                {!GPS_LOCKED_STATUSES.includes(
-                  selectedTrip.status,
-                ) && (
+                {selectedTrip.status === 'BOARDING' && (
                   <SeatCard
                     seats={selectedSeats}
                     saving={seatSaving}
                     onChange={(updater) =>
                       changeSeats(selectedTrip, updater)
-                    }
-                    onEditCapacity={() =>
-                      setCapacityOpen(true)
                     }
                   />
                 )}
@@ -4630,20 +4521,6 @@ export default function DriverDashboard() {
           handleResetDelay(selectedTrip.id)
         }
         onClose={() => setDelayOpen(false)}
-      />
-
-      <CapacitySheet
-        open={capacityOpen && Boolean(selectedTrip)}
-        seats={
-          selectedSeats ?? {
-            total: 0,
-            available: 0,
-          }
-        }
-        onChange={(updater) =>
-          changeSeats(selectedTrip, updater)
-        }
-        onClose={() => setCapacityOpen(false)}
       />
 
       <AddNumberSheet
