@@ -2716,11 +2716,7 @@ export default function DispatcherDashboard() {
               </div>
 
               <div
-                className={
-                  activeTab === 'fleet'
-                    ? 'block'
-                    : 'hidden lg:block'
-                }
+                className={activeTab === 'fleet' ? 'block' : 'hidden'}
               >
                 {fleetSection}
               </div>
