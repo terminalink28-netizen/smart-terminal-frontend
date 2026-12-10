@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import apiClient from '../api/axios';
+import AdminMetrics from '../components/AdminMetrics';
 import { useNavigate } from 'react-router-dom';
-import AdminOperationalReports from '../components/AdminOperationalReports';
 
 // High-contrast elevated flat UI (in the spirit of Grab / Google Maps):
 //   • Flat white cards lifted by one soft shadow, 16px corners, strong text contrast
@@ -34,7 +34,6 @@ const TABS = [
   { id: 'applications', label: 'Approvals', icon: 'inbox' },
   { id: 'vans',         label: 'Vans',      icon: 'van' },
   { id: 'users',        label: 'Users',     icon: 'users' },
-  { id: 'reports',      label: 'Reports',   icon: 'chart' },
   { id: 'audit',        label: 'Audit',     icon: 'list' },
 ];
 
@@ -143,7 +142,6 @@ const ICONS = {
   home:     'M3 11l9-8 9 8M5 10v10a1 1 0 001 1h4v-6h4v6h4a1 1 0 001-1V10',
   inbox:    'M3 13l3-8h12l3 8M3 13v6a1 1 0 001 1h16a1 1 0 001-1v-6M3 13h5l1 3h6l1-3h5',
   list:     'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
-  chart:    'M4 19V5M4 19h17M8 15v-4M13 15V7M18 15v-7',
   filter:   'M4 6h16M7 12h10M10 18h4',
   chevron:  'M9 6l6 6-6 6',
   sun:      'M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4M12 16a4 4 0 100-8 4 4 0 000 8z',
@@ -1151,7 +1149,7 @@ function AuditFiltersSheet({ open, onClose, trail }) {
 function BottomNav({ tab, onChange, pendingCount }) {
   return (
     <nav className="ui-nav fixed inset-x-0 bottom-0 z-40 md:hidden" aria-label="Sections">
-      <ul className="mx-auto grid max-w-2xl grid-cols-6">
+      <ul className="mx-auto grid max-w-lg grid-cols-5">
         {TABS.map((t) => {
           const on = tab === t.id;
           return (
@@ -1211,7 +1209,7 @@ function StatTile({ icon, label, value, tone }) {
   );
 }
 
-function OverviewTab({ data, pendingCount, fleetCounts, onGo, onAddStaff }) {
+function OverviewTab({ data, pendingCount, metrics, metricsRange, onMetricsRangeChange, metricsLoading, metricsError, onMetricsRetry, onGo, onAddStaff }) {
   return (
     <div className="space-y-4">
       <PageTitle title="Overview" subtitle="Provincial Integrated Transport Terminal and Business Complex" />
@@ -1221,6 +1219,15 @@ function OverviewTab({ data, pendingCount, fleetCounts, onGo, onAddStaff }) {
         <StatTile icon="users" label="System users" value={data.stats.totalUsers} tone="violet" />
         <StatTile icon="clock" label="Pending approvals" value={pendingCount} tone="warn" />
       </div>
+
+      <AdminMetrics
+        metrics={metrics}
+        range={metricsRange}
+        onRangeChange={onMetricsRangeChange}
+        loading={metricsLoading}
+        error={metricsError}
+        onRetry={onMetricsRetry}
+      />
 
       {pendingCount > 0 && (
         <Card className="flex items-center gap-3 p-4">
@@ -1232,18 +1239,6 @@ function OverviewTab({ data, pendingCount, fleetCounts, onGo, onAddStaff }) {
           <Btn variant="primary" size="sm" onClick={() => onGo('applications')}>Review</Btn>
         </Card>
       )}
-
-      <Card className="p-4">
-        <h2 className="mb-3 text-sm font-bold">Fleet right now</h2>
-        <div className="grid grid-cols-3 gap-3">
-          {Object.entries(VAN_STATUS_META).map(([key, meta]) => (
-            <div key={key} className="ui-soft rounded-xl p-3 text-center">
-              <p className={`num text-3xl c-${meta.tone}`}>{fleetCounts[key] ?? 0}</p>
-              <p className="c-muted mt-0.5 text-xs font-bold">{meta.label}</p>
-            </div>
-          ))}
-        </div>
-      </Card>
 
       <div className="grid gap-3 sm:grid-cols-2">
         <Btn variant="primary" size="lg" onClick={onAddStaff}><Icon name="plus" /> Add staff</Btn>
@@ -1476,6 +1471,10 @@ export default function AdminDashboard() {
   const [loading, setLoading]         = useState(true);
   const [fetchError, setFetchError]   = useState('');
   const [reloadToken, setReloadToken] = useState(0);
+  const [metricsRange, setMetricsRange] = useState('7d');
+  const [metrics, setMetrics] = useState(null);
+  const [metricsLoading, setMetricsLoading] = useState(true);
+  const [metricsError, setMetricsError] = useState('');
   const [loggingOut, setLoggingOut]   = useState(false);
 
   const [staffOpen, setStaffOpen]     = useState(false);
@@ -1542,6 +1541,38 @@ export default function AdminDashboard() {
     })();
     return () => ctrl.abort();
   }, [reloadToken]);
+
+  // Historical operational metrics are fetched separately from the dashboard
+  // snapshot. The request is cancelled on range changes/unmount and is also
+  // refreshed whenever the existing reload() action increments reloadToken.
+  useEffect(() => {
+    const ctrl = new AbortController();
+
+    async function loadMetrics() {
+      setMetricsLoading(true);
+      setMetricsError('');
+      setMetrics(null);
+
+      try {
+        const { data: result } = await apiClient.get('/admin/metrics', {
+          params: { range: metricsRange },
+          signal: ctrl.signal,
+        });
+
+        setMetrics(result ?? null);
+      } catch (err) {
+        if (isCanceled(err) || handleAuthFailure(err)) return;
+        setMetricsError(
+          describeApiError(err, 'Could not load operational metrics.'),
+        );
+      } finally {
+        if (!ctrl.signal.aborted) setMetricsLoading(false);
+      }
+    }
+
+    loadMetrics();
+    return () => ctrl.abort();
+  }, [metricsRange, reloadToken]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -1819,12 +1850,6 @@ export default function AdminDashboard() {
       .some((f) => String(f ?? '').toLowerCase().includes(q)));
   }, [staffRows, staffSearch]);
 
-  const fleetCounts = useMemo(() => {
-    const counts = {};
-    data.vans.forEach((v) => { counts[v.status] = (counts[v.status] ?? 0) + 1; });
-    return counts;
-  }, [data.vans]);
-
   // Sheets read the live record by id, so they always show the latest data.
   const selectedVan  = data.vans.find((v) => v.id === vanId) ?? null;
   const selectedUser = data.staff.find((u) => u.id === userId) ?? null;
@@ -1888,7 +1913,7 @@ export default function AdminDashboard() {
 
       <main className="ui-main mx-auto max-w-5xl pb-28 pt-5 md:pb-10">
         {tab === 'overview' && (
-          <OverviewTab data={data} pendingCount={pendingDrivers.length} fleetCounts={fleetCounts} onGo={setTab} onAddStaff={openStaff} />
+          <OverviewTab data={data} pendingCount={pendingDrivers.length} metrics={metrics} metricsRange={metricsRange} onMetricsRangeChange={setMetricsRange} metricsLoading={metricsLoading} metricsError={metricsError} onMetricsRetry={reload} onGo={setTab} onAddStaff={openStaff} />
         )}
         {tab === 'applications' && (
           <ApplicationsTab
@@ -1905,7 +1930,6 @@ export default function AdminDashboard() {
         {tab === 'users' && (
           <UsersTab users={filteredStaff} totalCount={staffRows.length} search={staffSearch} onSearch={setStaffSearch} onOpen={setUserId} onAdd={openStaff} />
         )}
-        {tab === 'reports' && <AdminOperationalReports />}
         {tab === 'audit' && (
           <AuditTab trail={trail} onOpenEntry={setAuditEntry} onOpenFilters={() => setFiltersOpen(true)} onExport={handleExportAudit} exporting={exporting} />
         )}
