@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import apiClient from '../api/axios';
 import { useNavigate } from 'react-router-dom';
+import AdminOperationalReports from '../components/AdminOperationalReports';
 
 // High-contrast elevated flat UI (in the spirit of Grab / Google Maps):
 //   • Flat white cards lifted by one soft shadow, 16px corners, strong text contrast
@@ -33,6 +34,7 @@ const TABS = [
   { id: 'applications', label: 'Approvals', icon: 'inbox' },
   { id: 'vans',         label: 'Vans',      icon: 'van' },
   { id: 'users',        label: 'Users',     icon: 'users' },
+  { id: 'reports',      label: 'Reports',   icon: 'chart' },
   { id: 'audit',        label: 'Audit',     icon: 'list' },
 ];
 
@@ -141,6 +143,7 @@ const ICONS = {
   home:     'M3 11l9-8 9 8M5 10v10a1 1 0 001 1h4v-6h4v6h4a1 1 0 001-1V10',
   inbox:    'M3 13l3-8h12l3 8M3 13v6a1 1 0 001 1h16a1 1 0 001-1v-6M3 13h5l1 3h6l1-3h5',
   list:     'M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01',
+  chart:    'M4 19V5M4 19h17M8 15v-4M13 15V7M18 15v-7',
   filter:   'M4 6h16M7 12h10M10 18h4',
   chevron:  'M9 6l6 6-6 6',
   sun:      'M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4M12 16a4 4 0 100-8 4 4 0 000 8z',
@@ -1148,7 +1151,7 @@ function AuditFiltersSheet({ open, onClose, trail }) {
 function BottomNav({ tab, onChange, pendingCount }) {
   return (
     <nav className="ui-nav fixed inset-x-0 bottom-0 z-40 md:hidden" aria-label="Sections">
-      <ul className="mx-auto grid max-w-lg grid-cols-5">
+      <ul className="mx-auto grid max-w-2xl grid-cols-6">
         {TABS.map((t) => {
           const on = tab === t.id;
           return (
@@ -1902,6 +1905,7 @@ export default function AdminDashboard() {
         {tab === 'users' && (
           <UsersTab users={filteredStaff} totalCount={staffRows.length} search={staffSearch} onSearch={setStaffSearch} onOpen={setUserId} onAdd={openStaff} />
         )}
+        {tab === 'reports' && <AdminOperationalReports />}
         {tab === 'audit' && (
           <AuditTab trail={trail} onOpenEntry={setAuditEntry} onOpenFilters={() => setFiltersOpen(true)} onExport={handleExportAudit} exporting={exporting} />
         )}
